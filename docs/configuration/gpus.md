@@ -24,7 +24,7 @@ in `basalt` itself and in `basalt-bench`. The server also supports `gpu-mode poo
   valid forms in the message ([upgrading](../changelog/0.5.7.md#upgrading)).
 
 ```
-gpus: peer; RTX 5090 (nvidia-smi 0) main, share 0.80; RTX 5060 Ti (nvidia-smi 1) peer, share 0.20 (bandwidth)
+gpus: peer; RTX 5090 (nvidia-smi 0) main; RTX 5060 Ti (nvidia-smi 1) peer
 ```
 
 The start prints this line before the load and each card's part after it. `--gpu-plan` prints the choice as JSON, with the mode and
