@@ -371,6 +371,7 @@ private:
             cur_block_ = card_block[0];
             dev_bytes_ = before;
         }
+        cur_block_ = card_block[0];   // the head and the drafter are the main card's, whatever the last layer's card
         if (want_block && !block_drafter(gg, w.dflash, H, g.n_layers, err)) return false;
         if (want_block) w.dflash.window = (int) std::min<int64_t>(w.dflash.window, req.max_context);
         if (want_mtp) {   // the pack's drafter layer, for --spec
