@@ -35,9 +35,9 @@ int model(Context& context) {
                     basalt::log::error("basalt generate", "%s: %s", o.model.c_str(), refused.c_str());
                     return 1;
                 }
-                if (g.lastkv || o.lastkv) {
-                    const size_t bytes = kernels::lastkv::consumers * sizeof(kernels::lastkv::Weights);
-                    if (!g.lastkv || !o.lastkv || context.model_file->range("lastkv").bytes != bytes)
+                if (g.lastkv_mask || o.lastkv) {
+                    const size_t bytes = kernels::lastkv::adapter_bytes(g.lastkv_mask);
+                    if (!g.lastkv_mask || !o.lastkv || context.model_file->range("lastkv").bytes != bytes)
                         return fatal_start_error("invalid LastKV Preview adapter section");
                     if (!no_spec || o.batch > 1 || o.gpus.mode != basalt::program::GpuMode::One ||
                         o.kv_resident || o.vram_elastic || (!o.kv.empty() && o.kv != "fp16" && o.kv != "int8"))
@@ -51,7 +51,9 @@ int model(Context& context) {
                     if (cudaMemcpy(ptr, data.data(), bytes, cudaMemcpyHostToDevice) != cudaSuccess)
                         return fatal_start_error("LastKV adapter upload failed");
                     g.lastkv_weights = ptr;
-                    basalt::log::info("basalt generate", "LastKV Preview: layer 27 history, 1024 sink, 2048 window, prompt reuse off");
+                    basalt::log::info("basalt generate", "LastKV Preview%s: layer 27 history, %d consumers (mask %#x), 1024 sink, 2048 window, prompt reuse off",
+                                      g.lastkv_mask == kernels::lastkv::preview_mask ? "" : " hybrid",
+                                      std::popcount(g.lastkv_mask), unsigned(g.lastkv_mask));
                 }
                 select_shape(g);
                 g.native_dense = o.native_dense;

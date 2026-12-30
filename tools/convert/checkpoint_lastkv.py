@@ -1,4 +1,4 @@
-"""Qwen4 LastKV Preview. The v1 section is nine fixed-size F32 records in ascending consumer order."""
+"""Qwen4 LastKV Preview. Records are ordered by layer, all nine in v1 or the sharing subset in v2."""
 import math
 
 import numpy as np
@@ -7,6 +7,8 @@ import model_sections as S
 
 
 CONSUMERS = (3, 7, 11, 15, 19, 23, 31, 35, 39)
+HYBRID_FULL_LAYERS = (15, 19, 31)  # zero-based layers in addition to the donor
+HYBRID_CONSUMERS = tuple(layer for layer in CONSUMERS if layer not in HYBRID_FULL_LAYERS)
 SIDECAR = "lastkv_alphas.safetensors"
 # Static matrices keep the checkpoint's input-major order. Dynamic matrices are per query head.
 FIELDS = {
@@ -17,9 +19,18 @@ FIELDS = {
 }
 
 
-def section(directory, text):
+def metadata(hybrid):
+    kv = {"qwen4exp.lastkv.version": 2 if hybrid else 1, "tokenizer.chat_protocol": "qwen4"}
+    if hybrid:
+        kv["qwen4exp.lastkv.consumer_mask"] = sum(1 << ((layer - 3) // 4) for layer in HYBRID_CONSUMERS)
+    return kv
+
+
+def section(directory, text, *, hybrid=False):
     path = directory / SIDECAR
     if not any(k.startswith("lastkv_") for k in text) and not path.exists():
+        if hybrid:
+            raise S.ConvertError("--lastkv-hybrid requires a LastKV Preview checkpoint")
         return None
     expected = {
         "lastkv_kv_policy": "custom", "lastkv_donor_layers": [27],
@@ -58,4 +69,6 @@ def section(directory, text):
             raise S.ConvertError(f"{path}: truncated or nonfinite {key}")
         record[:, offset:offset + width] = values.reshape(len(CONSUMERS), width)
         offset += width
+    if hybrid:
+        record = record[[CONSUMERS.index(layer) for layer in HYBRID_CONSUMERS]]
     return record.tobytes()

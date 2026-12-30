@@ -272,12 +272,12 @@ __global__ void output_kernel(const Weights* w, int head0, int rows, const Q* q,
 
 }  // namespace
 
-bool prompt(const float* weights, int ordinal, const QsaAttnPools& local, const QsaAttnPools& history,
+bool prompt(const float* weights, int record, const QsaAttnPools& local, const QsaAttnPools& history,
             const int32_t* ids, const int32_t* steps, int cap, int page_size, int rows,
             const void* q, bool bf16, const void* gate, float* workspace, uint64_t bytes, uint16_t* out, void* stream) {
     if (bytes < 2 * sizeof(Row) || page_size != 4 || cap <= 0 || cap > capacity || rows <= 0 || !workspace || !weights ||
-        ordinal == donor || ordinal < 0 || ordinal > consumers) return false;
-    const auto* w = reinterpret_cast<const Weights*>(weights) + (ordinal < donor ? ordinal : ordinal - 1);
+        record < 0 || record >= consumers) return false;
+    const auto* w = reinterpret_cast<const Weights*>(weights) + record;
     auto* scratch = reinterpret_cast<Row*>(workspace);
     auto cs = (cudaStream_t) stream;
     // In tiny workspaces, divide heads into pairs. In larger workspaces, tile whole tokens.

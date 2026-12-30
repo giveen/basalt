@@ -50,6 +50,8 @@ def parse_args(description):
     ap.add_argument("--no-vision", action="store_true")
     ap.add_argument("--no-checkpoint-mtp", action="store_true",
                     help="omit the embedded draft layer from a standalone Qwen4 MoE checkpoint")
+    ap.add_argument("--lastkv-hybrid", action="store_true",
+                    help="with a standalone Qwen4 LastKV Preview checkpoint, keep full KV in selected layers")
     ap.add_argument("--expert-stats", metavar="STATS.npz",
                     help="round each routed expert to NVFP4 against its inputs' statistics (tools/convert/"
                          "qwen4_expert_stats.py; see checkpoint.expert_stats): mean squares weigh each column's error, "
@@ -143,12 +145,14 @@ def parse_args(description):
     if a.max_part_gb <= 0:
         ap.error("--max-part-gb must be above 0")
     ModelWriter.section_limit = int(a.max_part_gb * 1e9)
-    if a.no_checkpoint_mtp:
-        if not a.checkpoint or a.sections_from or a.requant_dense_q6k or a.drafter or a.dflash2 or a.splice or a.into:
-            ap.error("--no-checkpoint-mtp needs a standalone Qwen4 MoE --checkpoint")
+    if a.no_checkpoint_mtp or a.lastkv_hybrid:
+        flag = "--lastkv-hybrid" if a.lastkv_hybrid else "--no-checkpoint-mtp"
+        if (not a.checkpoint or a.sections_from or a.requant_dense_q6k or a.drafter or a.dflash2
+                or a.splice or a.into or (a.lastkv_hybrid and a.verify)):
+            ap.error(f"{flag} needs a standalone Qwen4 MoE --checkpoint")
         model_type = checkpoint_model_type(Path(a.checkpoint))
         if model_type not in Q4.TEXT_TYPES or model_type in Q4.DENSE_TYPES:
-            ap.error("--no-checkpoint-mtp needs a Qwen4 MoE checkpoint")
+            ap.error(f"{flag} needs a Qwen4 MoE checkpoint")
     if a.ngram_from_base and not a.exl3:
         ap.error("--ngram-from-base needs --exl3")
     if a.exl3 and (a.verify or a.dspark or a.dfly or a.dmtp or a.into or a.undo_dir or a.roll_back or a.requant_dense_q6k

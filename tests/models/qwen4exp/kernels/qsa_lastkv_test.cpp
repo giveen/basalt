@@ -213,7 +213,7 @@ bool random_check() {
     cudaFree(table); cudaFree(values); cudaFree(codes); cudaFree(scales);
     return ok;
 }
-bool session_check(bool int8) {
+bool session_check(bool int8, uint16_t mask, int cells) {
     using namespace basalt::core;
     ModelGeometry g;
     g.n_layers = 40;
@@ -227,9 +227,8 @@ bool session_check(bool int8) {
     g.n_expert_used = 8;
     g.n_ff = 512;
     qsa_set_kv_int8(int8);
-    constexpr int cells = 131072;
     const uint64_t full = session_bytes(g, cells, 8, 0, 40);
-    g.lastkv = true;
+    g.lastkv_mask = mask;
     const uint64_t bytes = session_bytes(g, cells, 8, 0, 40);
     const uint64_t pinned = qsa_kv_host_bytes();
     SessionState ss;
@@ -237,18 +236,26 @@ bool session_check(bool int8) {
     if (cudaMalloc(&base, bytes) != cudaSuccess) return false;
     const uint64_t used = session_init(g, cells, 8, base, ss);
     if (!used || used > bytes || ss.qsa_alloc != 10) return false;
-    bool ok = full > bytes && pinned == qsa_kv_host_bytes();
+    bool ok = pinned == qsa_kv_host_bytes();
+    int records = 0;
+    const int page = std::min(cells / 4 - 1, 1280);
     for (int i = 0; i < 10; ++i) {
         const auto& s = ss.qsa_states[i];
-        const bool donor = i == 6;
-        ok &= s.lastkv_donor == (donor ? nullptr : ss.qsa_states + 6);
-        ok &= !s.host.present() && s.n_slots == (donor ? cells : 5120) / 4 && s.idx_pooled_rows >= cells / 4;
+        const bool shared = (mask & (1u << i)) != 0;
+        const bool rolling = shared && cells > 5120;
+        ok &= s.lastkv_donor == (shared ? ss.qsa_states + 6 : nullptr);
+        ok &= s.lastkv_record == (shared ? records++ : -1);
+        ok &= !s.host.present() && s.n_slots == (rolling ? 5120 : cells) / 4 && s.idx_pooled_rows >= cells / 4;
         int32_t slot = -1;
-        if (cudaMemcpy(&slot, s.page_table + 1280, 4, cudaMemcpyDeviceToHost) != cudaSuccess) return false;
-        ok &= slot == (donor ? 1280 : 256);
+        if (cudaMemcpy(&slot, s.page_table + page, 4, cudaMemcpyDeviceToHost) != cudaSuccess) return false;
+        ok &= slot == (rolling ? 256 : page);
     }
-    std::printf("%s %s 131072 tokens: full %llu, LastKV %llu, used %llu, host KV %llu bytes\n",
-                ok ? "PASS" : "FAIL", int8 ? "INT8" : "FP16", (unsigned long long) full, (unsigned long long) bytes,
+    // A rolling consumer replaces a full pool and adds a 4-byte entry per 4-cell page.
+    const uint64_t saved = cells <= 5120 ? 0 : (cells - 5120) * (int8 ? 1056 : 2048) - cells;
+    ok &= full == bytes + records * saved;
+    std::printf("%s %s %d tokens, %d shared layers: full %llu, LastKV %llu, used %llu, host KV %llu bytes\n",
+                ok ? "PASS" : "FAIL", int8 ? "INT8" : "FP16", cells, records,
+                (unsigned long long) full, (unsigned long long) bytes,
                 (unsigned long long) used, (unsigned long long) (qsa_kv_host_bytes() - pinned));
     session_release(ss);
     delete[] ss.qsa_states;
@@ -260,5 +267,12 @@ bool session_check(bool int8) {
 int main() {
     int n = 0;
     if (cudaGetDeviceCount(&n) != cudaSuccess || !n) return 77;
-    return check(false) && check(true) && random_check() && session_check(false) && session_check(true) ? 0 : 1;
+    if (!check(false) || !check(true) || !random_check()) return 1;
+    constexpr uint16_t mixed = lastkv::preview_mask & ~((1u << 3) | (1u << 4) | (1u << 7));  // full at 15, 19 and 31
+    for (bool int8 : {false, true}) {
+        if (!session_check(int8, lastkv::preview_mask, 131072) || !session_check(int8, mixed, 131072)) return 1;
+        // All pages still fit, but consumers must already share history after position 3071.
+        if (!session_check(int8, mixed, 4096) || !session_check(int8, 1u << 9, 4096)) return 1;
+    }
+    return 0;
 }

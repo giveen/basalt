@@ -7,6 +7,7 @@
 #include "basalt/models/qwen4exp/decode/layout.hpp"
 #include "basalt/models/qwen4exp/shape.hpp"
 #include "basalt/models/qwen4exp/kernels/ngram.hpp"
+#include "basalt/models/qwen4exp/kernels/lastkv.hpp"
 
 #include <string>
 
@@ -145,11 +146,25 @@ inline std::string geometry_from_meta(const Meta& g, core::ModelGeometry& out) {
     if (out.n_layers % out.qsa_interval != 0)
         refused += std::string(refused.empty() ? "" : "; ") + "the layer count is not whole groups of " +
                    std::to_string(out.qsa_interval);
+    const auto* mask = g.get("qwen4exp.lastkv.consumer_mask");
     if (const MetaValue* v = g.get("qwen4exp.lastkv.version")) {
-        if (v->u != 1 || out.n_layers != 40 || out.n_embd != 2048 || out.n_head != 16 || out.n_head_kv != 2 ||
+        constexpr uint64_t all = kernels::lastkv::preview_mask;
+        auto unsigned_key = [](const MetaValue& key) {
+            return key.type == MetaType::U64 || key.type == MetaType::U32;
+        };
+        if (!unsigned_key(*v) || (v->u != 1 && v->u != 2) ||
+            out.n_layers != 40 || out.n_embd != 2048 || out.n_head != 16 || out.n_head_kv != 2 ||
             out.head_dim != 256 || out.qsa_interval != 4 || out.idx_top_k != 2048 || out.idx_block != 4 || out.n_rot != 64)
             return "invalid LastKV Preview geometry or version";
-        out.lastkv = true;
+        // V1 stores all nine records. V2 stores a strict subset in increasing QSA order.
+        if (v->u == 1 && !mask)
+            out.lastkv_mask = all;
+        else if (v->u == 2 && mask && unsigned_key(*mask) && mask->u && mask->u != all && !(mask->u & ~all))
+            out.lastkv_mask = uint16_t(mask->u);
+        else
+            return "invalid LastKV consumer mask for pack version";
+    } else if (mask) {
+        return "LastKV consumer mask without a version";
     }
     return refused;
 }

@@ -202,6 +202,7 @@ void layer_set_shared_early(bool enabled);
 /// fault.
 struct QsaState {
     const QsaState* lastkv_donor = nullptr;  ///< session-local history for LastKV consumers
+    int lastkv_record = -1;   ///< Compact index in the model's adapter section.
     uint16_t* k_pool = nullptr;      ///< [page][kv_head][page_size][head_dim] fp16 (null in INT8 mode)
     uint16_t* v_pool = nullptr;
     /// INT8 KV (qsa_set_kv_int8). Codes [page][kv_head][page_size][head_dim], one FP16 scale per 64.

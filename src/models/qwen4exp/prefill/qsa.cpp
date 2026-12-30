@@ -130,7 +130,7 @@ bool Prefill::Run::Chunk::stage_history(int64_t l) {
 bool Prefill::Run::Chunk::qsa(const core::LayerView& v, bool kv_only) {
     // ======================= QSA =======================
     const core::QsaState& st = ss.qsa_states[qsa_index];
-    if (g.lastkv && T > kernels::lastkv::window) {
+    if (g.lastkv_mask && T > kernels::lastkv::window) {
         err = "LastKV prefill cannot run more than one history window at once";
         return false;
     }
@@ -589,7 +589,7 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v, bool kv_only) {
         void* plane = !g.native_dense && !tp_rows && !stq_o ? m.gemm.i8_plane() : nullptr;
         const bool shared = st.lastkv_donor && p0 + T > kernels::lastkv::sink + kernels::lastkv::window;
         if (shared) {
-            if (!kernels::lastkv::prompt(g.lastkv_weights, qsa_index, pools, core::qsa_attn_pools(*st.lastkv_donor),
+            if (!kernels::lastkv::prompt(g.lastkv_weights, st.lastkv_record, pools, core::qsa_attn_pools(*st.lastkv_donor),
                                          m.sel_ids, m.steps_dev, m.cap, s.page_size, T,
                                          m.qsa_bf16 ? (const void*) m.qb : m.q, m.qsa_bf16,
                                          m.qsa_bf16 ? (const void*) m.Qfb : m.Qf, m.attn, m.attn_bytes, m.attn_h, m.cs)) {

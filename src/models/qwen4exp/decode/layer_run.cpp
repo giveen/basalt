@@ -221,7 +221,7 @@ int64_t max_blocks = (st.max_cells / s.idx_block) + 2;
     qsa_kv_resolve(st, g, b.ids, st.step, 1, cap, stream);
     if (st.kv_rot) basalt::kernels::fwht256_inplace_cuda(b.qcur, g.n_head, stream);   // <Hq, Hk> = <q, k>
     if (st.lastkv_donor) {
-        lastkv::decode(g.lastkv_weights, int(layer / g.qsa_interval), qsa_attn_pools(st), qsa_attn_pools(*st.lastkv_donor),
+        lastkv::decode(g.lastkv_weights, st.lastkv_record, qsa_attn_pools(st), qsa_attn_pools(*st.lastkv_donor),
                        b.ids, st.step, cap, 1, b.qcur, b.attn_scratch, b.attn, stream);
     } else if (dump == nullptr) {
         const basalt::kernels::QsaAttnPools pools = qsa_attn_pools(st);

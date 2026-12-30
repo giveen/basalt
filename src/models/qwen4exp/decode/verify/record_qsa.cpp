@@ -394,7 +394,7 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
     attn_q8 = gated_merge;
     PdlScope pa(pdl);   // the chunks after the top-k, the merge after them
     if (st.lastkv_donor)
-        lastkv::decode(v_.g_->lastkv_weights, qi, pools, qsa_attn_pools(*st.lastkv_donor), v_.sel_, v_.step_,
+        lastkv::decode(v_.g_->lastkv_weights, st.lastkv_record, pools, qsa_attn_pools(*st.lastkv_donor), v_.sel_, v_.step_,
                        v_.cap_, n, v_.qcur_, v_.attn_scratch_, v_.attn_, cs);
     else if (chunk_attn)
         qsa_dec_attn(v_.qcur_, pools, v_.sel_, v_.step_, v_.cap_, s,

@@ -97,6 +97,29 @@ int main() {
     check(r.empty() && shape_of(g) == kA3bShape, "Qwen4-35B-A3B's widths are the a3b shape");
     check(g.n_expert == 256 && g.n_expert_used == 8 && g.hc_lr == 256 && g.idx_key_dim == 128, "its experts, top-k, hc rank and indexer");
     check(g.ple_layer == 1 && g.ple_dim == 128, "its PLE: layer 1, 128-wide rows");
+    constexpr const char* version = "qwen4exp.lastkv.version";
+    constexpr const char* mask = "qwen4exp.lastkv.consumer_mask";
+    constexpr uint64_t mixed_mask = (1u << 1) | (1u << 4) | (1u << 5) | (1u << 7) | (1u << 9);
+    check(geometry_from_meta(a3b().u(version, 1), g).empty() && g.lastkv_mask == 959,
+          "LastKV v1 shares all nine consumers");
+    Meta selective = a3b();
+    selective.u(version, 2).u(mask, mixed_mask);
+    selective.m[mask].type = MetaType::U64;   // unsigned integers in a Basalt pack's JSON metadata
+    check(geometry_from_meta(selective, g).empty() && g.lastkv_mask == mixed_mask,
+          "LastKV v2 preserves selected consumers on both sides of layer 27");
+    check(geometry_from_meta(a3b(), g).empty() && g.lastkv_mask == 0, "a standard pack clears the consumer mask");
+    check(!geometry_from_meta(a3b().u(mask, mixed_mask), g).empty(), "a consumer mask requires a version");
+    check(!geometry_from_meta(a3b().u(version, 1).u(mask, mixed_mask), g).empty(), "v1 refuses a consumer mask");
+    check(!geometry_from_meta(a3b().u(version, 2), g).empty(), "v2 requires a consumer mask");
+    check(!geometry_from_meta(a3b().u(version, 3).u(mask, mixed_mask), g).empty(), "unknown LastKV versions are refused");
+    for (uint64_t bad : {0u, 959u, 1u | (1u << 6), 1u | (1u << 10), 1u | (1u << 16)})
+        check(!geometry_from_meta(a3b().u(version, 2).u(mask, bad), g).empty(),
+              "v2 requires a nonempty proper subset of the nine consumers");
+    check(!geometry_from_meta(a3b().u(version, 2).str(mask, "1"), g).empty(), "v2 refuses a string mask");
+    selective.u(mask, 1).m[mask].type = MetaType::BOOL;
+    check(!geometry_from_meta(selective, g).empty(), "v2 refuses a boolean mask");
+    check(!geometry_from_meta(flash().u(version, 2).u(mask, mixed_mask), g).empty(), "v2 refuses the Flash-Next shape");
+
     Meta lr = a3b();
     lr.u("qwen4exp.hyper_connection.low_rank", 320);
     check(!geometry_from_meta(lr, g).empty(), "the a3b widths with another hc rank are refused (no such shape)");

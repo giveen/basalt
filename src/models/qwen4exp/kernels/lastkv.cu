@@ -252,10 +252,10 @@ __global__ void merge(DecodeHead* scratch, const int* steps, float* out) {
 
 }  // namespace
 
-void decode(const float* weights, int ordinal, const QsaAttnPools& local, const QsaAttnPools& history,
+void decode(const float* weights, int record, const QsaAttnPools& local, const QsaAttnPools& history,
             const int32_t* ids, const int32_t* steps, int cap, int rows, const float* q,
             float* scratch, float* out, void* stream) {
-    const auto* w = reinterpret_cast<const Weights*>(weights) + (ordinal < donor ? ordinal : ordinal - 1);
+    const auto* w = reinterpret_cast<const Weights*>(weights) + record;
     auto* buffers = reinterpret_cast<DecodeHead*>(scratch);
     auto cs = static_cast<cudaStream_t>(stream);
     projection_in<false><<<dim3(heads * 16, rows), 256, 0, cs>>>(w, q, steps, buffers);

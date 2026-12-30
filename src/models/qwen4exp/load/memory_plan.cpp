@@ -374,8 +374,8 @@ void read_pack(const model::MemoryAsk& ask, const Options& o, bool split, PlanPa
     try {
         const GgufFile meta(path);
         if (const std::string refused = geometry_from_meta(meta, g); !refused.empty()) return refuse(refused);
-        if (g.lastkv != (k.mf.find("lastkv") != nullptr) ||
-            (g.lastkv && k.mf.range("lastkv").bytes != kernels::lastkv::consumers * sizeof(kernels::lastkv::Weights)))
+        if (bool(g.lastkv_mask) != (k.mf.find("lastkv") != nullptr) ||
+            (g.lastkv_mask && k.mf.range("lastkv").bytes != kernels::lastkv::adapter_bytes(g.lastkv_mask)))
             return refuse("invalid LastKV Preview adapter section");
         select_shape(g);
     } catch (const std::exception& e) {
@@ -575,7 +575,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     }
     Options o = raw_o;
     o.kv = ask.kv;
-    if (k.g.lastkv) {
+    if (k.g.lastkv_mask) {
         if (o.gpus.mode != program::GpuMode::One || o.batch > 1 || o.kv_resident || o.vram_elastic ||
             (o.spec_given && o.spec >= 2) || (o.kv != "fp16" && o.kv != "int8")) {
             p.reason = "LastKV Preview needs a single GPU, one request, speculation off and resident fp16 or int8 KV";
@@ -659,7 +659,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
 
     // the weights the start lays out before the cache (read_pack), and the adapters' factors
     c.weights += adapters.dense + (split ? 0 : adapters.experts);
-    if (g.lastkv) c.weights += core::cuda_malloc_bytes(k.mf.range("lastkv").bytes);
+    if (g.lastkv_mask) c.weights += core::cuda_malloc_bytes(k.mf.range("lastkv").bytes);
     c.weights += core::cuda_malloc_bytes(k.arena) + core::cuda_malloc_bytes(k.native);
     c.weights += core::cuda_malloc_bytes(k.i8.bytes(0, g.n_layers, true));
     c.weights += core::cuda_malloc_bytes(k.stq.bytes(0, g.n_layers, true));

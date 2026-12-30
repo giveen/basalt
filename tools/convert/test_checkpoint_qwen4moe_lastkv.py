@@ -1,4 +1,6 @@
 """LastKV packs cannot silently fall back to ordinary Qwen4 attention."""
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -8,6 +10,7 @@ import numpy as np
 
 import checkpoint_lastkv as lk
 import model_sections as S
+from qwen4moe_fixture import build
 from test_checkpoint import write_safetensors
 
 
@@ -41,6 +44,25 @@ class LastKVTest(unittest.TestCase):
         with self.assertRaises(S.ConvertError):
             lk.section(self.path, {})
 
+    def test_hybrid_requires_standalone_lastkv(self):
+        build(self.path)
+        out = self.path / "model.basalt"
+        cmd = [sys.executable, str(Path(__file__).with_name("convert.py")), "--lastkv-hybrid", "--out", str(out)]
+        for opts, error in (([], "needs a standalone"), (["--checkpoint", str(self.path)], "requires a LastKV Preview")):
+            run = subprocess.run([*cmd, *opts], capture_output=True, text=True)
+            self.assertNotEqual(run.returncode, 0)
+            self.assertIn(f"--lastkv-hybrid {error}", run.stderr)
+            self.assertFalse(out.exists())
+
+    def test_hybrid_metadata(self):
+        self.assertEqual(lk.metadata(False), {"qwen4exp.lastkv.version": 1, "tokenizer.chat_protocol": "qwen4"})
+        self.assertEqual(lk.HYBRID_CONSUMERS, (3, 7, 11, 23, 35, 39))
+        kv = lk.metadata(True)
+        self.assertEqual(kv["qwen4exp.lastkv.version"], 2)
+        mask = kv["qwen4exp.lastkv.consumer_mask"]
+        self.assertIs(type(mask), int)
+        self.assertEqual(mask, 0b1100100111)
+
     @patch.object(lk, "FIELDS", {"first": (2,), "second": (1,)})
     def test_per_consumer_order_and_validation(self):
         rows = np.arange(27, dtype="<f4").reshape(9, 3)
@@ -51,10 +73,13 @@ class LastKVTest(unittest.TestCase):
             })
         write((9, 1))
         self.assertEqual(lk.section(self.path, self.text), rows.tobytes())
+        keep = [layer not in lk.HYBRID_FULL_LAYERS for layer in lk.CONSUMERS]
+        self.assertEqual(lk.section(self.path, self.text, hybrid=True), rows[keep].tobytes())
         write((1, 9))
         with self.assertRaisesRegex(S.ConvertError, "second"):
             lk.section(self.path, self.text)
-        rows[8, 0] = np.nan
+        rows[keep.index(False), 0] = np.nan  # even an adapter omitted from the hybrid pack must validate
         write((9, 1))
-        with self.assertRaisesRegex(S.ConvertError, "nonfinite"):
-            lk.section(self.path, self.text)
+        for hybrid in (False, True):
+            with self.assertRaisesRegex(S.ConvertError, "nonfinite"):
+                lk.section(self.path, self.text, hybrid=hybrid)

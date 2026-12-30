@@ -84,8 +84,8 @@ struct ModelGeometry {
     /// The adapters served beside the weights (adapters.hpp), null: none, and nothing of them exists. `adapter_rank`: their
     /// highest rank, at least 1 with any, by which the windows' and the prompt's buffers for them are sized.
     const adapter::Bank* adapters = nullptr;
-    bool lastkv = false;   ///< fixed donor layout, also used by the dry run
-    const float* lastkv_weights = nullptr;  ///< v1 consumer records on the model device
+    uint16_t lastkv_mask = 0;   ///< Bit i shares history at indexed attention ordinal i.
+    const float* lastkv_weights = nullptr;  ///< Packed in increasing consumer order.
     int adapter_rank = 0;
 
     int64_t hc_dim() const { return hc * n_embd; }

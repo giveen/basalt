@@ -76,7 +76,7 @@ def from_checkpoint(a) -> None:
     try:
         import checkpoint_lastkv as LK
         ck = C.Checkpoint(a.checkpoint, separate=(LK.SIDECAR,))
-        lastkv = LK.section(ck.dir, ck.text)
+        lastkv = LK.section(ck.dir, ck.text, hybrid=a.lastkv_hybrid)
         if lastkv is not None and (base is not None or a.drafter):
             die("LastKV Preview requires its own checkpoint without an external drafter or base pack")
         if a.no_checkpoint_mtp:
@@ -112,8 +112,7 @@ def from_checkpoint(a) -> None:
             die("a BASE has one n-gram table")
         kv = C.model_kv(ck, 18 if q6k else 7, a.name)
         if lastkv is not None:
-            kv["qwen4exp.lastkv.version"] = 1
-            kv["tokenizer.chat_protocol"] = "qwen4"
+            kv.update(LK.metadata(a.lastkv_hybrid))
         dense = S.Dense(dense_src, False)
     except (S.ConvertError, Q4.SpecError) as e:
         die(str(e))

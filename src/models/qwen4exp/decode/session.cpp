@@ -34,12 +34,12 @@ namespace {
 constexpr uint64_t SESSION_STATE_ALIGN = 256;
 
 int64_t local_ring(const ModelGeometry& g, int64_t ordinal) {
-    return g.lastkv && ordinal != kernels::lastkv::donor ? kernels::lastkv::ring : 0;
+    return g.lastkv_mask && (g.lastkv_mask & (1u << ordinal)) ? kernels::lastkv::ring : 0;
 }
 
 uint64_t session_qsa_bytes(const ModelGeometry& g, int64_t cells, int64_t first, int64_t count, bool elastic) {
     if (!g.n_qsa_layers()) return 0;
-    if (!g.lastkv)
+    if (!g.lastkv_mask)
         return qsa_state_bytes(g, cells, true, 0, elastic) + (count - 1) * qsa_state_bytes(g, cells, false, 0, elastic);
     uint64_t bytes = 0;
     for (int64_t j = 0; j < count; ++j)
@@ -113,7 +113,7 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
     // rest stay value-initialized nulls.  The FIRST ALLOCATED one (the session's primary, ordinal qsa_ord0)
     // owns the RoPE table that the others - and the prefill staging identity, and the MTP drafter - borrow.
     const bool elastic = qsa_kv_elastic() > 0;
-    if (g.lastkv && (elastic || s.qsa_ord0 != 0 || s.qsa_alloc != 10)) return 0;
+    if (g.lastkv_mask && (elastic || s.qsa_ord0 != 0 || s.qsa_alloc != 10)) return 0;
     s.qsa_state_arena = take(session_qsa_bytes(g, max_cells, s.qsa_ord0, s.qsa_alloc, elastic));
     s.qsa_states = new QsaState[(size_t) g.n_qsa_layers()]();
     s.qsa_buf_arena = take(qsa_buffers_bytes(g, max_cells));
@@ -147,6 +147,7 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
     QsaKvGroup group;   // the layers' pool arrays share one range (elastic states)
     group.layers = s.qsa_alloc;
     qsa_set_kv_group(&group);
+    int record = 0;
     for (int64_t j = 0; j < s.qsa_alloc; ++j) {
         const int64_t ordinal = s.qsa_ord0 + j, ring = local_ring(g, ordinal);
         if (qsa_state_init(g, max_cells, qp,
@@ -159,7 +160,11 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
             s.qsa_states = nullptr;
             return 0;
         }
-        if (ring) s.qsa_states[ordinal].lastkv_donor = &s.qsa_states[kernels::lastkv::donor];
+        if (ring) {
+            auto& state = s.qsa_states[ordinal];
+            state.lastkv_donor = &s.qsa_states[kernels::lastkv::donor];
+            state.lastkv_record = record++;
+        }
         qp += qsa_state_bytes(g, max_cells, j == 0, ring);
     }
     qsa_set_kv_group(nullptr);
