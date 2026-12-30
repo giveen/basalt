@@ -5,6 +5,7 @@
 #include "basalt/core/model_file.hpp"
 #include "basalt/model/rope_flags.hpp"
 #include "basalt/models/qwen4exp/decode/layer.hpp"
+#include "basalt/models/qwen4exp/kernels/lastkv.hpp"
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/log.hpp"
 #include "basalt/models/qwen4exp/options.hpp"
@@ -41,11 +42,19 @@ std::optional<int> resolve_model_options(Options& o, bool multi_gpu) {
     // Speculation needs the pack's drafter; prompt chunks are sized from what the expert cache can lend; the experts
     // the GPU does not hold go to page-locked RAM when they fit (a plain file mapping when not); the adaptive tier
     // of a server on one card runs a round every window.  An explicit flag always wins.
-    if (!o.spec_given && (!o.mtp.empty() || !o.dflash2.empty())) o.spec = 8;
+    if (!o.lastkv && !o.spec_given && (!o.mtp.empty() || !o.dflash2.empty())) o.spec = 8;
     if (!o.prefill_given) {
         o.prefill_auto = o.prefill_auto_fit = true;
         o.prefill_auto_max = 65536;
         o.prefill_chunk = o.prefill_auto_max;
+    }
+    if (o.lastkv) {
+        if (o.batch <= 1) o.batch = 0;
+        o.prompt_cache = 0;  // a rewind can name local pages already recycled by the ring
+        o.conversation_cache_mib = o.conversation_cache_disk_mib = 0;
+        o.prefill_auto = o.prefill_auto_fit = false;
+        constexpr int64_t window = kernels::lastkv::window;
+        o.prefill_chunk = o.prefill_chunk > 0 ? std::min<int64_t>(o.prefill_chunk, window) : window;
     }
     if (!o.mmap_experts && !o.resident_cpu_experts && o.shared_expert_arena.empty() && !o.expert_profile.empty()) {
         o.mmap_experts = o.resident_cpu_experts = o.resident_pin = o.resident_soft = true;

@@ -54,6 +54,36 @@ byte. DIR needs only `config.json` and the shards that hold `mtp.*` tensors; the
 For a new conversion, `meta.mtp.source_sha256` hashes the source tensor bytes and names, in the same format as a fetched
 MTP manifest. Older checkpoint builds recorded a digest of the tensor layout.
 
+## Experimental LastKV Preview
+
+Use the [LastKV Preview checkpoint](https://huggingface.co/ZefanCai/LastKV-Qwen4-Preview) and an engine with
+LastKV support. Earlier engines can silently run ordinary Qwen4 attention on the pack. Keep it separate from
+the standard Qwen4-35B-A3B pack. This text-only recipe rounds the experts without calibration statistics.
+
+```sh
+hf download ZefanCai/LastKV-Qwen4-Preview --revision d48c500c8eb7e7bc4a8b2279c2d87c054223d569 \
+    --local-dir LastKV-Qwen4-Preview
+python3 tools/convert/convert.py --checkpoint LastKV-Qwen4-Preview --out LastKV-Qwen4-Preview-NVFP4.basalt \
+    --expert-device cuda --expert-batch 16 --workers 10 --ple-q iq4_nl --no-checkpoint-mtp --no-vision \
+    --dense-i8 only --head-i8
+bin/basalt --serve --model LastKV-Qwen4-Preview-NVFP4.basalt --gpu 0 --spec 0 --kv int8 --max-context 32768
+```
+
+The converter validates the donor mapping and `lastkv_alphas.safetensors`. It writes `qwen4exp.lastkv.version = 1`
+and the `lastkv` section with nine FP32 records in consumer layer order. Each record holds the two RoPE maps,
+the key and value maps and six per-head dynamic projections. The engine selects this layout from the pack.
+
+Layer 27 retains all its keys and values. Each other indexed attention layer keeps its own indexer, first
+1,024 tokens and most recent 2,048 tokens. Earlier selected positions read layer 27 through the trained maps.
+The local allocation includes another 2,048 slots for writes during prefill. Chunks are capped at 2,048 tokens
+so a layer before 27 can always read the donor history from previous chunks. The first shared position is
+query 3,072 (zero-based). Use a longer prompt to exercise this path.
+
+Use one GPU and one request at a time, with resident `fp16` or `int8` KV and speculation off.
+Prompt and conversation reuse are disabled because the rolling pages cannot restore an arbitrary prefix.
+The ordinary Qwen4 BF16 quality reference measures the combined effect of the model change and conversion.
+Testing conversion alone requires a reference from the same LastKV checkpoint.
+
 ## The 8-bit pack
 
 For cards with the VRAM for it (a 96 GB card holds every expert), one command builds the 8-bit pack straight from the BF16

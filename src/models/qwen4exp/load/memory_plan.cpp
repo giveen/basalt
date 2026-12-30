@@ -14,6 +14,7 @@
 #include "basalt/models/qwen4exp/decode/gdn_split_plan.hpp"
 #include "basalt/models/qwen4exp/decode/kv_arena.hpp"
 #include "basalt/models/qwen4exp/decode/layout.hpp"
+#include "basalt/models/qwen4exp/kernels/lastkv.hpp"
 #include "basalt/models/qwen4exp/decode/mtp.hpp"
 #include "basalt/models/qwen4exp/decode/session.hpp"
 #include "basalt/models/qwen4exp/decode/native_dense.hpp"
@@ -373,6 +374,9 @@ void read_pack(const model::MemoryAsk& ask, const Options& o, bool split, PlanPa
     try {
         const GgufFile meta(path);
         if (const std::string refused = geometry_from_meta(meta, g); !refused.empty()) return refuse(refused);
+        if (g.lastkv != (k.mf.find("lastkv") != nullptr) ||
+            (g.lastkv && k.mf.range("lastkv").bytes != kernels::lastkv::consumers * sizeof(kernels::lastkv::Weights)))
+            return refuse("invalid LastKV Preview adapter section");
         select_shape(g);
     } catch (const std::exception& e) {
         return refuse(e.what());
@@ -571,6 +575,17 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     }
     Options o = raw_o;
     o.kv = ask.kv;
+    if (k.g.lastkv) {
+        if (o.gpus.mode != program::GpuMode::One || o.batch > 1 || o.kv_resident || o.vram_elastic ||
+            (o.spec_given && o.spec >= 2) || (o.kv != "fp16" && o.kv != "int8")) {
+            p.reason = "LastKV Preview needs a single GPU, one request, speculation off and resident fp16 or int8 KV";
+            return;
+        }
+        o.lastkv = true;
+        o.spec = o.plan_spec = 1;
+        o.batch = o.prompt_cache = 0;
+        o.conversation_cache_mib = o.conversation_cache_disk_mib = 0;
+    }
     if (o.batch != 0 && cli::batch_slots_off_reason(o.serve, o.batch, false, split, ask.kv, (int) o.kv_resident) != nullptr)
         o.batch = 0;
     const core::ModelSources& srcs = k.srcs;
@@ -644,6 +659,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
 
     // the weights the start lays out before the cache (read_pack), and the adapters' factors
     c.weights += adapters.dense + (split ? 0 : adapters.experts);
+    if (g.lastkv) c.weights += core::cuda_malloc_bytes(k.mf.range("lastkv").bytes);
     c.weights += core::cuda_malloc_bytes(k.arena) + core::cuda_malloc_bytes(k.native);
     c.weights += core::cuda_malloc_bytes(k.i8.bytes(0, g.n_layers, true));
     c.weights += core::cuda_malloc_bytes(k.stq.bytes(0, g.n_layers, true));

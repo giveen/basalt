@@ -9,6 +9,7 @@
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/models/qwen4exp/kernels/gdn.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
+#include "basalt/models/qwen4exp/kernels/lastkv.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_q8.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_disk.hpp"
@@ -73,7 +74,7 @@ struct KvPlan {
     int mode = 0;
     int64_t pages = 0, slots = 0, pooled_rows = 0;
 };
-KvPlan kv_plan(const QsaShapes& s, int64_t max_cells, int64_t ring_cells) {
+KvPlan kv_plan(const QsaShapes& s, int64_t max_cells, int64_t ring_cells, bool lastkv = false) {
     KvPlan p;
     p.pages = (max_cells + s.page_size - 1) / s.page_size;
     p.slots = p.pages;
@@ -81,7 +82,7 @@ KvPlan kv_plan(const QsaShapes& s, int64_t max_cells, int64_t ring_cells) {
     if (ring_cells < 0) return p;   // ring_cells < 0: always fully resident
     if (ring_cells > 0) {
         const int64_t r = (ring_cells + s.page_size - 1) / s.page_size;
-        if (r < p.pages) { p.mode = 2; p.slots = r; p.pooled_rows = 2; }   // the drafter has no indexer
+        if (r < p.pages) { p.mode = 2; p.slots = r; if (!lastkv) p.pooled_rows = 2; }   // only the drafter has no indexer
     } else if (g_kv_resident > 0) {
         const int64_t r = (std::max(g_kv_resident, qsa_kv_resident_min()) + s.page_size - 1) / s.page_size;
         if (r < p.pages) { p.mode = 1; p.slots = r; }
@@ -162,7 +163,7 @@ uint64_t qsa_kv_host_bytes() { return g_kv_host_bytes; }
 uint64_t qsa_kv_floor_bytes(const ModelGeometry& g, int64_t max_cells, int64_t states, bool owns_rope, uint64_t gran, int64_t cells,
                             bool draft, int64_t ring_cells) {
     const QsaShapes s = qsa_shapes(g);
-    const KvPlan p = kv_plan(s, max_cells, ring_cells);
+    const KvPlan p = kv_plan(s, max_cells, ring_cells, g.lastkv);
     if (states <= 0 || !kv_elastic_layout(s, p)) return 0;
     // the format as qsa_state_init sets it: the main layers' (ring_cells 0), or the drafter's (MtpDrafter::load: INT8 for
     // K8V4 and K8V5, never grouped)
@@ -197,8 +198,8 @@ uint64_t qsa_kv_floor_bytes(const ModelGeometry& g, int64_t max_cells, int64_t s
 
 uint64_t qsa_state_host_bytes(const ModelGeometry& g, int64_t max_cells, int64_t ring_cells) {
     const QsaShapes s = qsa_shapes(g);
-    const KvPlan p = kv_plan(s, max_cells, ring_cells);
-    if (p.mode == 0) return 0;
+    const KvPlan p = kv_plan(s, max_cells, ring_cells, g.lastkv);
+    if (p.mode == 0 || (p.mode == 2 && g.lastkv)) return 0;
     // the state's format as qsa_state_init sets it (a hybrid K8V4 state never streams)
     const int fmt = g_kv_k8v5 ? basalt::kernels::kKvK8V5
                   : g_kv_q4   ? basalt::kernels::kKvQ4
@@ -220,7 +221,7 @@ uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_ro
 
 uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_rope, int64_t ring_cells, bool elastic_kv) {
     const QsaShapes s = qsa_shapes(g);
-    const KvPlan p = kv_plan(s, max_cells, ring_cells);
+    const KvPlan p = kv_plan(s, max_cells, ring_cells, g.lastkv);
     uint64_t n = 0;
     const bool elastic = elastic_kv && kv_elastic_layout(s, p);   // elastic: pooled keys & rope (and mode 0 K/V pools) live in arenas
     const bool elastic_pools = elastic && p.mode == 0;
@@ -243,7 +244,7 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
                         const QsaState* share_rope, int64_t ring_cells,
                         basalt::kernels::KvDiskBacking* kv_disk, int kv_disk_layer) {
     const QsaShapes s = qsa_shapes(g);
-    const KvPlan p = kv_plan(s, max_cells, ring_cells);
+    const KvPlan p = kv_plan(s, max_cells, ring_cells, g.lastkv);
     const int64_t pages = p.pages;
     Cursor c{(uint8_t*) base};
     st.kv_int8 = g_kv_int8 && !g_kv_q4;
@@ -511,7 +512,8 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     st.host = basalt::kernels::KvHostPools{};
     st.kv_disk = nullptr;
     st.kv_disk_layer = -1;
-    if (p.mode != 0) {
+    // LastKV retains old cells in the donor alone. Only resumable MTP rings need a host mirror.
+    if (p.mode == 1 || (p.mode == 2 && !g.lastkv)) {
         const int kv_fmt = st.kv_k8v5 ? basalt::kernels::kKvK8V5
                                        : st.kv_q4 ? basalt::kernels::kKvQ4
                                                   : st.kv_int8 ? basalt::kernels::kKvInt8 : basalt::kernels::kKvF16;
@@ -607,7 +609,17 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     if (p.mode == 1) {
         if (!g_kv_lazy) basalt::kernels::kv_stream_reset(st.map, nullptr);
     } else if (p.mode == 2) {
-        basalt::kernels::kv_ring_table(st.page_table, pages, p.slots, nullptr);
+        if (g.lastkv) {
+            std::vector<int32_t> table(pages);
+            for (int64_t i = 0; i < pages; ++i)
+                table[i] = basalt::kernels::lastkv::page_slot(i, s.page_size);
+            if (cudaMemcpy(st.page_table, table.data(), pages * sizeof(int32_t), cudaMemcpyHostToDevice) != cudaSuccess) {
+                qsa_state_release(st);
+                return 0;
+            }
+        } else {
+            basalt::kernels::kv_ring_table(st.page_table, pages, p.slots, nullptr);
+        }
     }
     cudaDeviceSynchronize();
     return c.used;

@@ -94,11 +94,13 @@ std::optional<int> select_gpus(CommonOptions& o, std::vector<GpuCard>& chosen_ca
         std::string memory;
         if (choice.error.empty() && adapter != nullptr && take_cards(true))
             memory = generate::memory_plan_json(o, *adapter);
+        const auto formats = !o.pack_kv_formats.empty() ? o.pack_kv_formats
+                             : adapter ? adapter->kv_formats() : model::KvFormats{};
         std::string lossy;
         for (const auto& f : o.lossy) lossy += (lossy.empty() ? "" : ",") + f.flag;
         std::printf("%s\n", bp::gpu_plan_json(visible, choice, o.arch, o.quality_flags, o.quality_window, o.plan_spec, o.max_context,
                                              o.model_name, lossy, o.community_kv,
-                                             adapter != nullptr ? model::kv_formats_json(adapter->kv_formats()) : std::string(),
+                                             adapter != nullptr ? model::kv_formats_json(formats) : std::string(),
                                              memory).c_str());
         return choice.error.empty() ? 0 : 2;
     }

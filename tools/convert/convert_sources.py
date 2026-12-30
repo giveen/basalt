@@ -74,7 +74,11 @@ def from_checkpoint(a) -> None:
     base_meta = json.loads(base.read("meta")) if base is not None else {}
     q6k = not a.dense_q8_0
     try:
-        ck = C.Checkpoint(a.checkpoint)
+        import checkpoint_lastkv as LK
+        ck = C.Checkpoint(a.checkpoint, separate=(LK.SIDECAR,))
+        lastkv = LK.section(ck.dir, ck.text)
+        if lastkv is not None and (base is not None or a.drafter):
+            die("LastKV Preview requires its own checkpoint without an external drafter or base pack")
         if a.no_checkpoint_mtp:
             # The dense int8 copy also picks up draft projections directly from the checkpoint.
             ck.t = {n: t for n, t in ck.t.items() if not n.startswith("mtp.")}
@@ -107,6 +111,9 @@ def from_checkpoint(a) -> None:
         if len(ples) > 1 and base is not None:
             die("a BASE has one n-gram table")
         kv = C.model_kv(ck, 18 if q6k else 7, a.name)
+        if lastkv is not None:
+            kv["qwen4exp.lastkv.version"] = 1
+            kv["tokenizer.chat_protocol"] = "qwen4"
         dense = S.Dense(dense_src, False)
     except (S.ConvertError, Q4.SpecError) as e:
         die(str(e))
@@ -157,6 +164,8 @@ def from_checkpoint(a) -> None:
             print("writing sections:", flush=True)
             for p in sorted(q for q in (Path(tmp) / "tokenizer").iterdir() if q.is_file()):
                 job.file(f"tokenizer/{p.name}", p)
+            if lastkv is not None:
+                job.bytes("lastkv", lastkv)
             job.chunks("dense", dense.chunks())
             job.bytes("dense.index", dense.index_text())
             if mx8 is not None:
@@ -246,6 +255,8 @@ def from_checkpoint(a) -> None:
                 ck_files |= {v[0] for k, v in ck.t.items() if k.startswith("mtp.")}
             if vision:
                 ck_files |= {v[0] for k, v in ck.t.items() if k.startswith("model.visual.")}
+            if lastkv is not None:
+                ck_files.add(ck.dir / LK.SIDECAR)
             ck_files = sorted(ck_files)
             meta = {
                 "format": "basalt", "version": 2, "name": a.name or base_meta.get("name") or ck.dir.name,

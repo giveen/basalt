@@ -4,6 +4,7 @@
 #include <algorithm>
 
 #include "basalt/core/ram_load.hpp"
+#include "basalt/program/options.hpp"
 #include "basalt/core/tier_policy.hpp"
 #include <cstdio>
 
@@ -309,7 +310,7 @@ std::string memory_json(const ModelAdapter& adapter, MemoryAsk ask) {
     settle(plan);
     // each KV format's largest contexts, up to the longest the model takes
     std::string largest;
-    const KvFormats formats = adapter.kv_formats();
+    const KvFormats formats = ask.o && !ask.o->pack_kv_formats.empty() ? ask.o->pack_kv_formats : adapter.kv_formats();
     std::vector<std::string> names;
     for (const KvFormat& f : formats) names.emplace_back(f.name);
     if (names.empty()) names.push_back(ask.kv);

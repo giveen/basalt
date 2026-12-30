@@ -10,6 +10,7 @@
 #include <algorithm>
 
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
+#include "basalt/models/qwen4exp/kernels/lastkv.hpp"
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/kernels/quantize_act.hpp"
 #include "basalt/models/qwen4exp/kernels/s2_expert_grouped.hpp"
@@ -31,6 +32,20 @@ namespace basalt::core {
 namespace {
 
 constexpr uint64_t SESSION_STATE_ALIGN = 256;
+
+int64_t local_ring(const ModelGeometry& g, int64_t ordinal) {
+    return g.lastkv && ordinal != kernels::lastkv::donor ? kernels::lastkv::ring : 0;
+}
+
+uint64_t session_qsa_bytes(const ModelGeometry& g, int64_t cells, int64_t first, int64_t count, bool elastic) {
+    if (!g.n_qsa_layers()) return 0;
+    if (!g.lastkv)
+        return qsa_state_bytes(g, cells, true, 0, elastic) + (count - 1) * qsa_state_bytes(g, cells, false, 0, elastic);
+    uint64_t bytes = 0;
+    for (int64_t j = 0; j < count; ++j)
+        bytes += qsa_state_bytes(g, cells, j == 0, local_ring(g, first + j), false);
+    return bytes;
+}
 
 uint64_t align_up(uint64_t n, uint64_t a) { return (n + a - 1) / a * a; }
 
@@ -58,10 +73,7 @@ uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k, int
     uint64_t n = 0;
     n += gdn_buffers_bytes(g);
     n += (uint64_t) gdn_n * gdn_state_floats(g) * 4;
-    // One QSA state carries the RoPE table; the others borrow it.
-    if (g.n_qsa_layers() > 0)
-        n += qsa_state_bytes(g, max_cells, true, 0, elastic_kv) +
-             (uint64_t) (q_n - 1) * qsa_state_bytes(g, max_cells, false, 0, elastic_kv);
+    n += session_qsa_bytes(g, max_cells, q_lo, q_n, elastic_kv);
     n += qsa_buffers_bytes(g, max_cells);
     n += moe_buffers_bytes(g, k);
     n += block_buffers_bytes(g);
@@ -100,8 +112,9 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
     // same way, which is a coupling with nothing to gain.  Only the range's ordinals are initialized; the
     // rest stay value-initialized nulls.  The FIRST ALLOCATED one (the session's primary, ordinal qsa_ord0)
     // owns the RoPE table that the others - and the prefill staging identity, and the MTP drafter - borrow.
-    const uint64_t first = qsa_state_bytes(g, max_cells, true), rest = qsa_state_bytes(g, max_cells, false);
-    s.qsa_state_arena = take(g.n_qsa_layers() > 0 ? first + (uint64_t) (s.qsa_alloc - 1) * rest : 0);
+    const bool elastic = qsa_kv_elastic() > 0;
+    if (g.lastkv && (elastic || s.qsa_ord0 != 0 || s.qsa_alloc != 10)) return 0;
+    s.qsa_state_arena = take(session_qsa_bytes(g, max_cells, s.qsa_ord0, s.qsa_alloc, elastic));
     s.qsa_states = new QsaState[(size_t) g.n_qsa_layers()]();
     s.qsa_buf_arena = take(qsa_buffers_bytes(g, max_cells));
 
@@ -134,9 +147,10 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
     QsaKvGroup group;   // the layers' pool arrays share one range (elastic states)
     group.layers = s.qsa_alloc;
     qsa_set_kv_group(&group);
-    for (int64_t j = 0; j < s.qsa_alloc; ++j)
-        if (qsa_state_init(g, max_cells, qp + (j == 0 ? 0 : first + (uint64_t) (j - 1) * rest),
-                           s.qsa_states[s.qsa_ord0 + j], j == 0 ? nullptr : &s.qsa_states[s.qsa_ord0], 0,
+    for (int64_t j = 0; j < s.qsa_alloc; ++j) {
+        const int64_t ordinal = s.qsa_ord0 + j, ring = local_ring(g, ordinal);
+        if (qsa_state_init(g, max_cells, qp,
+                           s.qsa_states[ordinal], j == 0 ? nullptr : &s.qsa_states[s.qsa_ord0], ring,
                            s.kv_disk, (int) j) == 0) {
             qsa_set_kv_group(nullptr);
             s.kv_group = group.arena;
@@ -145,6 +159,9 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
             s.qsa_states = nullptr;
             return 0;
         }
+        if (ring) s.qsa_states[ordinal].lastkv_donor = &s.qsa_states[kernels::lastkv::donor];
+        qp += qsa_state_bytes(g, max_cells, j == 0, ring);
+    }
     qsa_set_kv_group(nullptr);
     if (group.arena != nullptr) { s.kv_group = group.arena; s.kv_extra.push_back(group.arena); }
     qsa_buffers_init(g, max_cells, s.qsa_buf_arena, s.qsa_bufs);

@@ -4,6 +4,7 @@
 #include "basalt/core/alloc_granule.hpp"
 #include "basalt/model/adapter.hpp"
 #include "basalt/model/memory_plan.hpp"
+#include "basalt/program/options.hpp"
 #include "basalt/models/qwen4exp/decode/gdn_split_plan.hpp"
 #include "peer_keep.hpp"
 
@@ -326,6 +327,15 @@ int main() {
         // fp16: it starts while weights, KV and reserve fit (7 GiB of KV: 114688 tokens), every expert stays while 2 GiB
         // more fit too (81920 tokens); fp8 halves the KV
         CHECK(has(j, "\"largest_context\":{\"fp16\":{\"starts\":114688,\"fits\":81920},\"fp8\":{\"starts\":229376,\"fits\":163840}}"));
+    }
+    // A pack can support fewer cache formats than its architecture.
+    {
+        basalt::program::CommonOptions options;
+        MemoryAsk a = ask("fp16", 32768);
+        a.o = &options;
+        CHECK(has(memory_json(planner, a), "\"fp8\":{\"starts\":"));
+        options.pack_kv_formats = {{"fp16"}};
+        CHECK(has(memory_json(planner, a), "\"largest_context\":{\"fp16\":{\"starts\":114688,\"fits\":81920}}"));
     }
     // a context whose KV leaves room for some experts only: it starts with the rest in RAM
     {

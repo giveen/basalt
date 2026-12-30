@@ -11,6 +11,7 @@
 #include "basalt/models/qwen4exp/kernels/kv_k8v5.hpp"
 #include "basalt/models/qwen4exp/decode/layer.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_decode_attn.hpp"
+#include "basalt/models/qwen4exp/kernels/lastkv.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_prompt_attn.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_select.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_two_pass.hpp"
@@ -129,6 +130,10 @@ bool Prefill::Run::Chunk::stage_history(int64_t l) {
 bool Prefill::Run::Chunk::qsa(const core::LayerView& v, bool kv_only) {
     // ======================= QSA =======================
     const core::QsaState& st = ss.qsa_states[qsa_index];
+    if (g.lastkv && T > kernels::lastkv::window) {
+        err = "LastKV prefill cannot run more than one history window at once";
+        return false;
+    }
     const core::WeightRef *wq = need(v, "attn_q.weight", err), *wk = need(v, "attn_k.weight", err),
                           *wv = need(v, "attn_v.weight", err), *wo = need(v, "attn_output.weight", err),
                           *wik = need(v, "indexer.k_proj.weight", err),
@@ -582,18 +587,25 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v, bool kv_only) {
         const bool stq_o = wo->has_stq();
         const bool tp_rows = m.tp_sync != nullptr && !g.native_dense;
         void* plane = !g.native_dense && !tp_rows && !stq_o ? m.gemm.i8_plane() : nullptr;
-        if (m.qsa_bf16 && (!basalt::kernels::qsa_prompt_attn_union_bf16(
+        const bool shared = st.lastkv_donor && p0 + T > kernels::lastkv::sink + kernels::lastkv::window;
+        if (shared) {
+            kernels::lastkv::attend(g.lastkv_weights, qsa_index, pools, core::qsa_attn_pools(*st.lastkv_donor),
+                                    m.sel_ids, m.steps_dev, m.cap, s.page_size, T,
+                                    m.qsa_bf16 ? (const void*) m.qb : m.q, m.qsa_bf16,
+                                    m.qsa_bf16 ? (const void*) m.Qfb : m.Qf, nullptr, m.attn_h, m.cs);
+        }
+        if (!shared && m.qsa_bf16 && (!basalt::kernels::qsa_prompt_attn_union_bf16(
                                                    m.qb, pools, m.sel_ids, m.steps_dev, m.cap, s, m.Qfb, m.attn_h, T, m.attn,
                                                    tp_bytes, m.cs, (int8_t*) plane,
                                                    plane != nullptr ? i8::plane_scales(plane, T, ZV) : nullptr))) {
             err = "prefill: " + v.name("attn_output.weight") + ": the union attention did not run on the BF16 rows";
             return false;
         }
-        const bool rows_i8 = (m.qsa_bf16 && plane != nullptr) || (!m.qsa_bf16 && !st.kv_rot && !st.kv_hybrid && plane != nullptr &&
+        const bool rows_i8 = (!shared && m.qsa_bf16 && plane != nullptr) || (!shared && !m.qsa_bf16 && !st.kv_rot && !st.kv_hybrid && plane != nullptr &&
                              basalt::kernels::qsa_prompt_attn_union(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s, nullptr,
                                                                     m.Qf, m.attn_h, T, m.attn, tp_bytes, m.cs,
                                                                     (int8_t*) plane, i8::plane_scales(plane, T, ZV)));
-        const bool gated = m.qsa_bf16 || rows_i8 ||
+        const bool gated = shared || m.qsa_bf16 || rows_i8 ||
                            (fused && basalt::kernels::qsa_prompt_attn_gated(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s,
                                                                             m.Qf, m.attn_h, T, m.cs)) ||
                            (!st.kv_rot && !st.kv_hybrid &&

@@ -13,6 +13,7 @@ add_library(model_qwen4exp_kernels STATIC
   src/models/qwen4exp/kernels/gr.cu
   src/models/qwen4exp/kernels/gdn.cu
   src/models/qwen4exp/kernels/qsa.cu
+  src/models/qwen4exp/kernels/lastkv.cu
   src/models/qwen4exp/kernels/native_gr_norm.cu
   src/models/qwen4exp/kernels/native_moe.cu
   src/models/qwen4exp/kernels/native_gdn.cu
@@ -142,6 +143,11 @@ add_library(model_qwen4exp_engine STATIC src/models/qwen4exp/decode/layer.cpp sr
   src/models/qwen4exp/conversation/conversation_snapshot.cpp
   src/models/qwen4exp/conversation/conversation_state.cpp)
 if(BUILD_TESTING)
+  add_executable(qsa_lastkv_test tests/models/qwen4exp/kernels/qsa_lastkv_test.cpp)
+  target_include_directories(qsa_lastkv_test PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+  target_link_libraries(qsa_lastkv_test PRIVATE model_qwen4exp_engine ${_gpu_runtime_target})
+  basalt_gpu_test(NAME qsa_lastkv_test COMMAND qsa_lastkv_test)
+  set_tests_properties(qsa_lastkv_test PROPERTIES SKIP_RETURN_CODE 77)
   option(BASALT_MTP_SLOT_CHECKS "Build the MTP slot comparison and fault-injection engine" OFF)
   if(BASALT_MTP_SLOT_CHECKS)
     target_sources(model_qwen4exp_engine PRIVATE src/models/qwen4exp/decode/mtp/slot_check.cpp)

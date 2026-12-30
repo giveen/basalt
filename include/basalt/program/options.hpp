@@ -9,6 +9,7 @@
 #include "basalt/adapter/adapter.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
 #include "basalt/model/flag_defaults.hpp"
+#include "basalt/model/kv_formats.hpp"
 #include "basalt/model/multi_gpu.hpp"
 #include "basalt/model/rope_flags.hpp"
 #include "basalt/model/route_flags.hpp"
@@ -128,6 +129,7 @@ struct CommonOptions {
     std::string arch;                  ///< the --model file's architecture
     std::string ppl_base, ppl_out;     ///< --ppl-base, --ppl-out
     std::string model_name;            ///< the pack's community-row name from the model registry (empty when unknown), for --gpu-plan
+    model::KvFormats pack_kv_formats;  ///< a pack can narrow its architecture's --kv choices
     std::string quality_flags;         ///< the flags the quality gate starts this model with, for --gpu-plan
     std::string community_kv;          ///< the model registry's KV format for community rows, for --gpu-plan
     int quality_window = 1;            ///< the widest window the gate scores on this model (0: as the request asks)

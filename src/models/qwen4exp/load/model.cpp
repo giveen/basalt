@@ -3,6 +3,8 @@
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "models/qwen4exp/meta.hpp"
 #include "context.hpp"
+#include "basalt/models/qwen4exp/kernels/lastkv.hpp"
+#include <memory>
 
 namespace basalt::models::qwen4exp::generate {
 
@@ -16,6 +18,7 @@ int model(Context& context) {
     basalt::core::LoadProgress::planning();
     basalt::core::ModelGeometry g;   // the model file's metadata sets it below
     int64_t K = 10;
+    std::unique_ptr<float, decltype(&cudaFree)> lastkv_weights(nullptr, cudaFree);
     // THE ROPE CONFIG RESOLVES HERE, BEFORE ANY WEIGHT MOVES - the CLI and the model file have both spoken,
     // and `session_init` below builds the rope table from it and captures the kernels reading its constants
     // (rope_scaling.hpp); the only hard constraint is "set before that", and dying on a bad rope key beats
@@ -31,6 +34,24 @@ int model(Context& context) {
                 if (!refused.empty()) {
                     basalt::log::error("basalt generate", "%s: %s", o.model.c_str(), refused.c_str());
                     return 1;
+                }
+                if (g.lastkv || o.lastkv) {
+                    const size_t bytes = kernels::lastkv::consumers * sizeof(kernels::lastkv::Weights);
+                    if (!g.lastkv || !o.lastkv || context.model_file->range("lastkv").bytes != bytes)
+                        return fatal_start_error("invalid LastKV Preview adapter section");
+                    if (!no_spec || o.batch > 1 || o.gpus.mode != basalt::program::GpuMode::One ||
+                        o.kv_resident || o.vram_elastic || (!o.kv.empty() && o.kv != "fp16" && o.kv != "int8"))
+                        return fatal_start_error("LastKV Preview needs single-GPU --serve --spec 0 with one request and resident fp16 or int8 KV");
+                    std::vector<uint8_t> data;
+                    if (!context.model_file->read("lastkv", data, err)) return fatal_start_error(err);
+                    float* ptr = nullptr;
+                    if (cudaMalloc(&ptr, bytes) != cudaSuccess)
+                        return fatal_start_error("LastKV adapter allocation failed");
+                    lastkv_weights.reset(ptr);
+                    if (cudaMemcpy(ptr, data.data(), bytes, cudaMemcpyHostToDevice) != cudaSuccess)
+                        return fatal_start_error("LastKV adapter upload failed");
+                    g.lastkv_weights = ptr;
+                    basalt::log::info("basalt generate", "LastKV Preview: layer 27 history, 1024 sink, 2048 window, prompt reuse off");
                 }
                 select_shape(g);
                 g.native_dense = o.native_dense;

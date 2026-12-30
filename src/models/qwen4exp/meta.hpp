@@ -145,6 +145,12 @@ inline std::string geometry_from_meta(const Meta& g, core::ModelGeometry& out) {
     if (out.n_layers % out.qsa_interval != 0)
         refused += std::string(refused.empty() ? "" : "; ") + "the layer count is not whole groups of " +
                    std::to_string(out.qsa_interval);
+    if (const MetaValue* v = g.get("qwen4exp.lastkv.version")) {
+        if (v->u != 1 || out.n_layers != 40 || out.n_embd != 2048 || out.n_head != 16 || out.n_head_kv != 2 ||
+            out.head_dim != 256 || out.qsa_interval != 4 || out.idx_top_k != 2048 || out.idx_block != 4 || out.n_rot != 64)
+            return "invalid LastKV Preview geometry or version";
+        out.lastkv = true;
+    }
     return refused;
 }
 

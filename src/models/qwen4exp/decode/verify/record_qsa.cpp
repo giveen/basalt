@@ -15,6 +15,7 @@
 #include "basalt/models/qwen4exp/kernels/native_rope.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
+#include "basalt/models/qwen4exp/kernels/lastkv.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_decode_attn.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_dec_attn.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_dec_fused.hpp"
@@ -387,12 +388,15 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
     const QsaAttnPools pools = qsa_attn_pools(st);
     // staged chunks and the gate in the merge, the same bits. An NVFP4 cache has rotated keys: the
     // merge turns each head's output back by the same Hadamard before gating, so it takes these pools too.
-    gated_merge = !st.kv_hybrid && qsa_dec_attn_supported(pools, s);
+    gated_merge = !st.lastkv_donor && !st.kv_hybrid && qsa_dec_attn_supported(pools, s);
     if (v_.fork_offsets(n) && !(gated_merge && st.kv_int8)) v_.fork_ready_[n] = false;
     chunk_attn = gated_merge || (fused_q4 && qsa_dec_attn_supported(pools, s));
     attn_q8 = gated_merge;
     PdlScope pa(pdl);   // the chunks after the top-k, the merge after them
-    if (chunk_attn)
+    if (st.lastkv_donor)
+        lastkv::attend(v_.g_->lastkv_weights, qi, pools, qsa_attn_pools(*st.lastkv_donor), v_.sel_, v_.step_,
+                       v_.cap_, s.page_size, n, v_.qcur_, false, nullptr, v_.attn_, nullptr, cs);
+    else if (chunk_attn)
         qsa_dec_attn(v_.qcur_, pools, v_.sel_, v_.step_, v_.cap_, s,
                      v_.attn_scratch_, v_.attn_, n, cs,
                      gated_merge ? v_.qfull_ : nullptr, gated_merge ? v_.attn32_ : nullptr,

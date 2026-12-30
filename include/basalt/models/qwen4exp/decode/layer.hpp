@@ -201,6 +201,7 @@ void layer_set_shared_early(bool enabled);
 /// shorter than the sequence would have `rope_neox_apply` read past it, which is a wrong rotation rather than a
 /// fault.
 struct QsaState {
+    const QsaState* lastkv_donor = nullptr;  ///< session-local history for LastKV consumers
     uint16_t* k_pool = nullptr;      ///< [page][kv_head][page_size][head_dim] fp16 (null in INT8 mode)
     uint16_t* v_pool = nullptr;
     /// INT8 KV (qsa_set_kv_int8). Codes [page][kv_head][page_size][head_dim], one FP16 scale per 64.
@@ -240,13 +241,13 @@ struct QsaState {
 
     /// KV STREAMING (`kv_stream.hpp`). `kv_mode` 0: every page in VRAM, identity
     /// table (n_slots == n_pages, no host copy). 1: streamed - the authoritative K/V in `host`, `n_slots` pages
-    /// in VRAM, `map` resolves the selection's blocks on device. 2: a ring (the MTP drafter's window) - `n_slots`
-    /// pages at `block % n_slots`, with the host copy for a resume. The pool pointers above point at the slots.
+    /// in VRAM, `map` resolves the selection's blocks on device. 2: a ring. MTP keeps a host copy for
+    /// resuming, LastKV preserves a prefix and keeps older history only in the donor.
     int kv_mode = 0;
     int64_t n_slots = 0;
     basalt::kernels::KvHostPools host;
     basalt::kernels::KvStreamMap map;
-    int64_t idx_pooled_rows = 0;     ///< rows of `idx_pooled` (a ring, which has no indexer, keeps 2)
+    int64_t idx_pooled_rows = 0;     ///< rows of `idx_pooled` (the MTP drafter has no indexer and keeps 2)
 
     float* idx_tail = nullptr;       ///< (idx_block - 1, idx_dim): the raw tail of the block being filled
     float* idx_dead = nullptr;       ///< (idx_dim,): the spare slot's key, CONSTANT for the sequence
@@ -277,7 +278,7 @@ struct QsaState {
     /// copy and give back the overlap the doorbell protocol exists for.
     int32_t* host_step = nullptr;    ///< (kStepCount,) pinned
     int32_t* host_pos = nullptr;     ///< (n_head,) pinned
-    void* host_pinned = nullptr;     ///< pinned backing for `host` pools (kv_mode != 0)
+    void* host_pinned = nullptr;     ///< pinned backing for streamed pools and MTP rings
     basalt::kernels::KvDiskBacking* kv_disk = nullptr;   ///< non-owning; shared per SessionState when --kv-disk is active
     int kv_disk_layer = -1;
 };

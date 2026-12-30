@@ -134,8 +134,19 @@ const model::KvFormats& kv_formats() {
 }
 
 std::optional<int> finish_flags(Options& o) {
-    if (const auto code = model::check_kv(kv_formats(), o.kv, "basalt generate")) return code;
-    if (o.kv.empty()) o.kv = model::kv_default(kv_formats());
+    core::ModelFile file;
+    std::string err;
+    if (!o.model.empty() && file.open(o.model, err) && file.find("lastkv")) {
+        o.lastkv = true;
+        o.model_name = "LastKV-Qwen4-Preview";
+        o.pack_kv_formats = {{"fp16"}, {"int8"}};
+        o.quality_flags = "--spec 0 --adapt-swaps 0 --peer-adapt-swaps 0 --resident-experts";
+        o.quality_window = 1;
+        if (!o.spec_given) o.spec = 0;
+    }
+    const auto& formats = o.pack_kv_formats.empty() ? kv_formats() : o.pack_kv_formats;
+    if (const auto code = model::check_kv(formats, o.kv, "basalt generate")) return code;
+    if (o.kv.empty()) o.kv = model::kv_default(formats);
     if (o.diag_gpu_check) {
         basalt::log::error("basalt generate", "--diag-gpu-check does not run in Qwen3.8-Flash-Next's serving engine; tools/gpu_identity.py compares its greedy tokens");
         return 2;
