@@ -97,6 +97,8 @@ Add `--lastkv-hybrid` to the conversion command and give the output a separate n
 Basalt layout uses the same Preview weights and keeps full history at layers 15, 19, 27 and 31 (zero-based).
 Layers 3, 7, 11, 23, 35 and 39 still read old positions from layer 27. The same serving restrictions apply.
 Check for `LastKV Preview hybrid` and `6 consumers` in the startup log.
+Use the matching Preview checkpoint. [Transferring the maps to standard Qwen4](../precision/qwen4-lastkv.md#transferring-the-adapters-to-standard-qwen4)
+substantially reduced long-context agreement with the BF16 reference.
 
 The cache and the expert weights can be quantized independently. Set `--kv nvfp4` at launch to use
 NVFP4 for both the local and donor caches. The maps operate on unrotated data. The kernels rotate the

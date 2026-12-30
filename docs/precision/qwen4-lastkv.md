@@ -143,6 +143,37 @@ NVFP4 KV increased KL by 0.00444 ± 0.00039 nats, reduced agreement by 0.231 ± 
 percentage points and multiplied PPL by 1.00477 ± 0.00059. It saves 254 MiB per session
 at 131,072 tokens. The six adapters occupy the same 90.4 MiB with either cache.
 
+## Transferring the adapters to standard Qwen4
+
+Keep the maps with the checkpoint they were trained on. In a transfer test, the six hybrid maps
+were added to the [standard NVFP4 pack](https://huggingface.co/jesdga/Qwen4-35B-A3B-Basalt/tree/e986e975935d96b01f491dd9f9bf4ca9dce112d5).
+All 19 original sections other than metadata retained their SHA-256 digests, including the
+tokenizer, FP8 hyper-connections, calibrated experts and output head. The test used the same
+token IDs, engine and 10,240 GPU expert slots for each row. Only the adapter section and
+metadata changed within each pair.
+
+The seven long conversations above supplied 4,011 assistant targets. Each row compares
+full-vocabulary Basalt scores to the ordinary BF16 reference. Errors are one conversation
+bootstrap standard error from 2,000 resamples.
+
+| History on standard weights | KV | Mean KL (nats) | Top-1 agreement | PPL ratio |
+| --- | --- | ---: | ---: | ---: |
+| Independent | INT8 | 0.0559 ± 0.0031 | 94.34 ± 0.24% | 1.037 ± 0.006 |
+| Transferred hybrid | INT8 | 0.3492 ± 0.0262 | 86.49 ± 0.66% | 1.415 ± 0.044 |
+| Independent | NVFP4 | 0.0669 ± 0.0034 | 93.37 ± 0.27% | 1.053 ± 0.007 |
+| Transferred hybrid | NVFP4 | 0.3419 ± 0.0284 | 85.76 ± 0.70% | 1.407 ± 0.047 |
+
+Relative to independent history on the same weights, the transfer multiplied perplexity
+by 1.365 ± 0.038 with INT8 KV and 1.336 ± 0.038 with NVFP4 KV. On the four conversations
+held out of layer selection, the factors were 1.420 ± 0.045 and 1.405 ± 0.037.
+These results measure the cost of using the released maps on a different backbone.
+
+As a control, the INT8 comparison also used the 21 short conversations in the quality
+suite's smoke sample. None exceeded 1,570 tokens. Across 13,288 assistant targets the
+top-256 scores differed, but the paired changes in KL (+0.00055 ± 0.00084 nats) and
+agreement (+0.04 ± 0.09 percentage points) were within one standard error. This sample
+never reached the first shared position.
+
 ## Comparing builds
 
 Use `--reproducible` for greedy replays and keep the expert placement and prefill chunk size fixed.
