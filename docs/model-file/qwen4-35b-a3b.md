@@ -69,11 +69,11 @@ python3 tools/convert/convert.py --checkpoint LastKV-Qwen4-Preview --out LastKV-
 bin/basalt --serve --model LastKV-Qwen4-Preview-NVFP4.basalt --gpu 0 --spec 0 --kv int8 --max-context 32768
 ```
 
-The converter validates the donor mapping and `lastkv_alphas.safetensors`. It writes `qwen4exp.lastkv.version = 1`
+The converter validates the donor mapping and `lastkv_alphas.safetensors`. By default it writes `qwen4exp.lastkv.version = 1`
 and the `lastkv` section with nine FP32 records in consumer layer order. Each record holds the two RoPE maps,
 the key and value maps and six per-head dynamic projections. The engine selects this layout from the pack.
 
-Layer 27 retains all its keys and values. Each other indexed attention layer keeps its own indexer, first
+Layer 27 retains all its keys and values. Each layer that shares history keeps its own indexer, first
 1,024 tokens and most recent 2,048 tokens. Earlier selected positions read layer 27 through the trained maps.
 The local allocation includes another 2,048 slots for writes during prefill. Chunks are capped at 2,048 tokens
 so a layer before 27 can always read the donor history from previous chunks. The first shared position is
@@ -90,6 +90,19 @@ Prompt and conversation reuse are disabled because the rolling pages cannot rest
 The ordinary Qwen4 BF16 quality reference measures the combined effect of the model change and conversion.
 Use a matching BF16 LastKV reference to check conversion and runtime precision. See the
 [long-context comparisons](../precision/qwen4-lastkv.md) for both references.
+
+### Hybrid LastKV
+
+Add `--lastkv-hybrid` to the conversion command and give the output a separate name. This experimental
+Basalt layout uses the same Preview weights and keeps full history at layers 15, 19, 27 and 31 (zero-based).
+Layers 3, 7, 11, 23, 35 and 39 still read old positions from layer 27. The same serving restrictions apply.
+Check for `LastKV Preview hybrid` and `6 consumers` in the startup log.
+
+The pack sets `qwen4exp.lastkv.version = 2` and `qwen4exp.lastkv.consumer_mask = 807`. Bit `i` marks
+a sharing layer at index `4*i + 3`. The converter validates all nine maps and writes only the six selected
+records in increasing layer order. They occupy 90.4 MiB. At 131,072 tokens with INT8 KV, the session takes
+822.1 MiB, saving 669.9 MiB after accounting for the maps. At 16,384 tokens the maps cost 22.4 MiB more
+than the cache saves. See the [layer selection and quality results](../precision/qwen4-lastkv.md#hybrid-lastkv).
 
 ## The 8-bit pack
 

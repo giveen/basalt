@@ -37,6 +37,48 @@ from the reference to the tested distribution. KL values across comparisons cann
 to assign the loss to individual stages. The uncertainty is one conversation-bootstrap standard error
 from 2,000 resamples. Three conversations give a limited estimate of variation.
 
+## Hybrid LastKV
+
+The [hybrid pack](../model-file/qwen4-35b-a3b.md#hybrid-lastkv) gives three consumers their own full
+history again. We tried individual layers and several combinations on conversations 410, 412 and 416
+(1,611 targets), keeping layer 27 as the donor throughout. Keeping layers 15, 19 and 31 gave mean KL
+0.1575 and 90.38% agreement. Substituting layer 35 for 31 gave similar KL (0.1572) and lower agreement
+(89.63%). Keeping all four gave 0.1322 and 91.00%, at the cost of one more full history. The six-consumer
+choice retains two thirds of Preview's net cache savings.
+
+The other four conversations (411, 413, 414 and 415) contributed 2,400 assistant targets. These results
+use the same ordinary BF16 reference, NVFP4 weights and INT8 KV as the first comparison. Basalt scored
+the full vocabulary with `--reproducible`, 2,048-token prefill chunks and all 10,240 expert slots on one GPU.
+Error bars give one standard error over 2,000 conversation bootstrap samples.
+
+| Four conversations held out of layer selection | Mean KL (nats) | Top-1 agreement | PPL ratio |
+| --- | ---: | ---: | ---: |
+| Independent histories | 0.0911 ± 0.0027 | 91.29 ± 0.46% | 1.087 ± 0.009 |
+| Preview, nine consumers | 0.4112 ± 0.0288 | 83.54 ± 0.29% | 1.519 ± 0.053 |
+| Hybrid, six consumers | 0.2049 ± 0.0129 | 88.08 ± 0.45% | 1.220 ± 0.020 |
+
+Hybrid improved KL on all four. Against Preview the paired change was −0.2063 ± 0.0182 nats
+and +4.54 ± 0.25 percentage points of agreement. Independent histories still gave the closest match.
+All seven long examples are news summarization prompts, so this gives limited evidence for other tasks.
+
+### Full quality suite
+
+All 417 conversations contributed 205,459 assistant targets. This comparison used the quality suite's
+top-256 output on both packs. It assigns the smallest listed log probability to reference IDs missing
+from the test row. One target outside the reference top K was excluded from perplexity on both runs.
+For the seven long conversations, this scoring gave mean KL of 0.3902 for Preview and 0.1857 for hybrid.
+Using all Basalt logits on the same seven gave 0.3916 and 0.1859 respectively.
+
+| All conversations vs ordinary BF16 | Mean KL (nats) | Top-1 agreement | PPL ratio |
+| --- | ---: | ---: | ---: |
+| Preview | 0.09608 ± 0.00485 | 92.323 ± 0.281% | 1.0793 ± 0.0046 |
+| Hybrid | 0.09212 ± 0.00430 | 92.417 ± 0.273% | 1.0746 ± 0.0037 |
+
+The paired changes were −0.00396 ± 0.00162 nats and +0.094 ± 0.048 percentage points. Hybrid PPL
+divided by Preview PPL was 0.9956 ± 0.0018. The 410 short conversations account for 98% of assistant
+targets and never read shared history. Their paired changes of +0.00003 ± 0.00015 nats and
+−0.006 ± 0.027 percentage points were within the bootstrap error.
+
 ## Comparing builds
 
 Use `--reproducible` for greedy replays and keep the expert placement and prefill chunk size fixed.
