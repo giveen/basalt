@@ -1,6 +1,7 @@
 // A selected cell crosses the local window boundary. The sink stays local, and both donor heads
 // contribute to the same score before a single softmax over all selected tokens.
 #include "basalt/models/qwen4exp/kernels/lastkv.hpp"
+#include "lastkv_oracle.hpp"
 #include "basalt/models/qwen4exp/decode/layer.hpp"
 #include "basalt/models/qwen4exp/decode/session.hpp"
 
@@ -27,6 +28,12 @@ template<class T> T* allocate(size_t n) {
     if (cudaMallocManaged(&ptr, sizeof(T) * n) != cudaSuccess) return nullptr;
     if (cudaMemset(ptr, 0, n * sizeof(T)) != cudaSuccess || cudaDeviceSynchronize() != cudaSuccess) return nullptr;
     return ptr;
+}
+
+size_t words_per_row() {
+    auto s = qsa_real_shapes();
+    s.n_head = 16;
+    return qsa_decode_attn_scratch_floats(qsa_selection_capacity(s), s);
 }
 
 bool check(bool int8) {
@@ -75,9 +82,20 @@ bool check(bool int8) {
         ids[3 * i + 2] = 3068;
         for (int h = 0; h < 16; ++h) q[(i * 16 + h) * 256] = 16;
     }
-    lastkv::attend(reinterpret_cast<float*>(w), 0, local, history, ids, steps, 3, 4, 2, q, false, nullptr, y, nullptr, nullptr);
-    if (cudaDeviceSynchronize() != cudaSuccess) return false;
+    auto* scratch = allocate<float>(2 * words_per_row());
+    auto* single = allocate<float>(16 * 256);
+    if (!scratch || !single) return false;
+    const auto* weights = reinterpret_cast<const float*>(w);
+    lastkv::decode(weights, 0, local, history, ids, steps, 3, 2, q, scratch, y, nullptr);
     bool ok = true;
+    for (int i = 0; i < 2; ++i) {
+        lastkv::decode(weights, 0, local, history, ids + i * 3, steps + i * kStepCount,
+                       3, 1, q + i * 16 * 256, scratch, single, nullptr);
+        if (cudaDeviceSynchronize() != cudaSuccess) return false;
+        ok &= std::memcmp(y + i * 16 * 256, single, 16 * 256 * sizeof(float)) == 0;
+    }
+    cudaFree(single);
+    cudaFree(scratch);
     for (int i = 0; i < 2 * 16 * 256; ++i) {
         const float e = std::exp(1.f);
         const float want = i % 256 ? 0.f : i < 16 * 256 ? 1.f : (2 + 3 * e) / (2 + e);
@@ -92,68 +110,9 @@ bool check(bool int8) {
     return ok;
 }
 
-// Scalar reference in double precision. Use the original token positions, including earlier
-// writes that have since been overwritten in the consumer's physical pool.
-template<int N> double rms(const double (&a)[N]) {
-    double sum = 0;
-    for (double x : a) sum += x * x;
-    return std::sqrt(sum / N + 1e-6);
-}
-
-template<int N, int M>
-double dot(const double* x, const float (&w)[N][M], int col) {
-    double sum = 0;
-    for (int j = 0; j < N; ++j) sum += x[j] * w[j][col];
-    return sum;
-}
-
-constexpr int pos = 8194, width = 2051;
-void reference(const lastkv::Weights& w, int h, const float* q, const int* ids, const int8_t* data, double* out) {
-    const int g = h / 8;
-    double x[192], hidden[128], key[384]{}, proj[512]{};
-    for (int j = 0; j < 192; ++j) x[j] = q[j + 64];
-    double norm = rms(x);
-    for (int j = 0; j < 128; ++j) {
-        double a = dot(x, w.q1[h], j) / norm;
-        hidden[j] = a / (1 + std::exp(-a)) * dot(x, w.q3[h], j) / norm;
-    }
-    for (int j = 0; j < 384; ++j)
-        for (int i = 0; i < 192; ++i) key[j] += x[i] * w.key[j][g * 192 + i];
-    double gain = rms(key);
-    for (int k = 0; k < 2; ++k) {
-        for (int j = 0; j < 32; ++j) {
-            double a = w.a[k][g][j], b = w.b[k][g][j];
-            proj[k * 256 + j] = q[j] * a + q[j + 32] * b;
-            proj[k * 256 + j + 32] = q[j + 32] * a - q[j] * b;
-        }
-        for (int j = 0; j < 192; ++j) {
-            int d = k * 192 + j;
-            proj[k * 256 + 64 + j] = key[d] + gain * std::tanh(dot(hidden, w.q2[h], d));
-        }
-    }
-    double sum = 0, own[256]{}, history[512]{};
-    for (int i = 0; i < width; ++i) {
-        int id = ids[i];
-        bool shared = id >= 1024 && pos - id >= 2048;
-        double logit = 0;
-        const int8_t* cell = data + id * 1024 + (shared ? 0 : g * 256);
-        for (int j = 0; j < (shared ? 512 : 256); ++j) logit += (shared ? proj[j] : q[j]) * cell[j] / 16.;
-        double p = std::exp(logit / 16.);
-        sum += p;
-        for (int j = 0; j < (shared ? 512 : 256); ++j)
-            (shared ? history : own)[j] += cell[512 + j] * p / 16.;
-    }
-    for (double& y : history) y /= sum;
-    double scale = rms(history), linear[256];
-    for (int j = 0; j < 128; ++j) {
-        double a = dot(history, w.o1[h], j) / scale;
-        hidden[j] = a / (1 + std::exp(-a)) * dot(x, w.oq[h], j) / norm;
-    }
-    for (int j = 0; j < 256; ++j) linear[j] = dot(history, w.value, g * 256 + j);
-    gain = rms(linear);
-    for (int j = 0; j < 256; ++j)
-        out[j] = own[j] / sum + linear[j] + gain * std::tanh(dot(hidden, w.o2[h], j));
-}
+using lastkv_oracle::pos;
+using lastkv_oracle::width;
+using lastkv_oracle::reference;
 
 bool random_check() {
     constexpr int pages = pos / 4 + 1, slots = lastkv::ring / 4;
@@ -197,6 +156,11 @@ bool random_check() {
         }
     double expected[16 * 256];
     for (int h = 0; h < 16; ++h) reference(*w, h, q + h * 256, ids, data.data(), expected + h * 256);
+    auto* scratch = allocate<float>(words_per_row());
+    auto* prefix = allocate<int>(width);
+    auto* zero = allocate<float>(16 * 256);
+    if (!scratch || !prefix || !zero) return false;
+    for (int i = 0; i < width; ++i) prefix[i] = i;
     bool ok = true;
     for (bool i8 : {false, true}) {
         QsaAttnPools local;
@@ -211,17 +175,40 @@ bool random_check() {
         }
         QsaAttnPools history = local;
         history.page_table = table + pages;
-        lastkv::attend(reinterpret_cast<float*>(w), 0, local, history, ids, step, width, 4, 1, q, false,
-                       nullptr, y, nullptr, nullptr);
+        const auto* weights = reinterpret_cast<const float*>(w);
+        lastkv::decode(weights, 0, local, history, ids, step, width, 1, q, scratch, y, nullptr);
         if (cudaDeviceSynchronize() != cudaSuccess) return false;
-        double max_error = 0;
+        double worst = 0, norm = 0, delta = 0;
         for (int j = 0; j < 16 * 256; ++j) {
             if (!std::isfinite(y[j])) return false;
-            max_error = std::max(max_error, std::abs(expected[j] - y[j]));
+            const double err = expected[j] - y[j];
+            worst = std::max(worst, std::abs(err));
+            norm += expected[j] * expected[j];
+            delta += err * err;
         }
-        std::printf("LastKV %s max abs %.8g\n", i8 ? "INT8" : "FP16", max_error);
-        ok &= max_error < 1e-5;
+        const double rel = std::sqrt(delta / norm);
+        std::printf("LastKV %s vs CPU max abs %.8g rel L2 %.8g\n", i8 ? "INT8" : "FP16", worst, rel);
+        ok &= worst < 1e-5 && rel < 1e-5;
+        // The local layout can fill 33 chunks. Zero queries give a uniform average,
+        // using the full pool for a prefix that has since rotated out of the ring.
+        for (int n : {width, 1, 0}) {
+            step[kStepPos] = std::max(n - 1, 0);
+            step[kStepWidth] = n;
+            lastkv::decode(weights, 0, history, history, prefix, step, width, 1, zero, scratch, y, nullptr);
+            if (cudaDeviceSynchronize() != cudaSuccess) return false;
+            for (int j = 0; j < 16 * 256; ++j) {
+                const int d = (j / (8 * 256)) * 256 + j % 256;
+                double sum = 0;
+                for (int i = 0; i < n; ++i) sum += data[i * 1024 + 512 + d];
+                ok &= std::abs(y[j] - sum / (16. * std::max(n, 1))) < 1e-5;
+            }
+        }
+        step[kStepPos] = pos;
+        step[kStepWidth] = width;
     }
+    cudaFree(prefix);
+    cudaFree(zero);
+    cudaFree(scratch);
     cudaFree(w); cudaFree(q); cudaFree(y); cudaFree(ids); cudaFree(step);
     cudaFree(table); cudaFree(values); cudaFree(codes); cudaFree(scales);
     return ok;

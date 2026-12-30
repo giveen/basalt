@@ -11,7 +11,7 @@
 #include "basalt/models/qwen4exp/kernels/kv_k8v5.hpp"
 #include "basalt/models/qwen4exp/decode/layer.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_decode_attn.hpp"
-#include "basalt/models/qwen4exp/kernels/lastkv.hpp"
+#include "basalt/models/qwen4exp/kernels/lastkv_prompt.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_prompt_attn.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_select.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_two_pass.hpp"
@@ -589,10 +589,13 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v, bool kv_only) {
         void* plane = !g.native_dense && !tp_rows && !stq_o ? m.gemm.i8_plane() : nullptr;
         const bool shared = st.lastkv_donor && p0 + T > kernels::lastkv::sink + kernels::lastkv::window;
         if (shared) {
-            kernels::lastkv::attend(g.lastkv_weights, qsa_index, pools, core::qsa_attn_pools(*st.lastkv_donor),
-                                    m.sel_ids, m.steps_dev, m.cap, s.page_size, T,
-                                    m.qsa_bf16 ? (const void*) m.qb : m.q, m.qsa_bf16,
-                                    m.qsa_bf16 ? (const void*) m.Qfb : m.Qf, nullptr, m.attn_h, m.cs);
+            if (!kernels::lastkv::prompt(g.lastkv_weights, qsa_index, pools, core::qsa_attn_pools(*st.lastkv_donor),
+                                         m.sel_ids, m.steps_dev, m.cap, s.page_size, T,
+                                         m.qsa_bf16 ? (const void*) m.qb : m.q, m.qsa_bf16,
+                                         m.qsa_bf16 ? (const void*) m.Qfb : m.Qf, m.attn, m.attn_bytes, m.attn_h, m.cs)) {
+                err = "LastKV prefill requires a valid adapter, 4-cell pages and attention workspace";
+                return false;
+            }
         }
         if (!shared && m.qsa_bf16 && (!basalt::kernels::qsa_prompt_attn_union_bf16(
                                                    m.qb, pools, m.sel_ids, m.steps_dev, m.cap, s, m.Qfb, m.attn_h, T, m.attn,

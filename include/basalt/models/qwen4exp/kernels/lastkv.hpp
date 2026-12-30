@@ -23,9 +23,10 @@ struct Weights {
     float o1[16][512][128], oq[16][192][128], o2[16][128][256];
 };
 
-// Decode emits ungated floats. Prompt rows carry a gate and emit gated fp16.
-void attend(const float* weights, int ordinal, const QsaAttnPools& local, const QsaAttnPools& history,
-            const int32_t* ids, const int32_t* steps, int cap, int page_size, int rows,
-            const void* q, bool bf16, const void* q_gate, float* decoded, uint16_t* prompt, void* stream);
+// Split-K decode on 4-cell pages. Scratch holds qsa_decode_attn_scratch_floats(2051, s)
+// floats per row, including for selections shorter than the full budget.
+void decode(const float* weights, int ordinal, const QsaAttnPools& local, const QsaAttnPools& history,
+            const int32_t* ids, const int32_t* steps, int cap, int rows, const float* q,
+            float* scratch, float* out, void* stream);
 
 }  // namespace basalt::kernels::lastkv
