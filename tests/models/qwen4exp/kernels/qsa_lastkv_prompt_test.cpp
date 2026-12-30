@@ -32,14 +32,14 @@ struct Buffers {
     }
 };
 
-bool check(int start) {
+bool check(int start, int index) {
     constexpr int dim = 16 * 256, cap = 2051;
     constexpr int rows = 7;
     constexpr size_t bytes = rows * dim * 3 * sizeof(float);
     constexpr int slots = lastkv::ring / 4;
     const int pages = (start + rows + 3) / 4, plane = (pages + slots) * 4 * 512;
     Buffers b;
-    auto* w = b.alloc<lastkv::Weights>(1);
+    auto* w = b.alloc<lastkv::Weights>(index + 1);
     auto* q = b.alloc<float>(rows * dim);
     auto* g = b.alloc<float>(rows * dim * 2);
     auto* qb = b.alloc<__nv_bfloat16>(rows * dim);
@@ -59,7 +59,8 @@ bool check(int start) {
     std::uniform_real_distribution<float> sample(-1.f, 1.f);
     std::vector<float> record(sizeof(*w) / 4);
     for (auto& x : record) x = sample(rng) * 0.08f;
-    std::memcpy(w, record.data(), sizeof(*w));
+    std::memset(w, 0, index * sizeof(*w));
+    std::memcpy(w + index, record.data(), sizeof(*w));
     const float* weights = reinterpret_cast<float*>(w);
     for (int i = 0; i < rows * dim; ++i) q[i] = float(qb[i] = __float2bfloat16(sample(rng)));
     for (int i = 0; i < rows * dim * 2; ++i) g[i] = float(gb[i] = __float2bfloat16(sample(rng)));
@@ -93,7 +94,7 @@ bool check(int start) {
         for (int h = 0; h < 16; ++h) {
             const int base = r * dim + h * 256;
             double* y = expected.data() + base;
-            lastkv_oracle::reference(*w, h, q + base, selected, data.data(), y, pos, n);
+            lastkv_oracle::reference(w[index], h, q + base, selected, data.data(), y, pos, n);
             for (int d = 0; d < 256; ++d) y[d] /= (1 + std::exp(-double(g[2 * base + 256 + d])));
         }
     }
@@ -115,7 +116,7 @@ bool check(int start) {
             const void* gate = bf ? static_cast<void*>(gb) : g;
             for (size_t size : {bytes, bytes / 2, size_t(8192)}) {
                 std::fill_n(out, rows * dim, 0xffff);
-                if (!lastkv::prompt(weights, 0, local, history, ids, steps, cap, 4, rows,
+                if (!lastkv::prompt(weights, index, local, history, ids, steps, cap, 4, rows,
                                     query, bf, gate, scratch, size, out, nullptr) ||
                     cudaDeviceSynchronize() != cudaSuccess) return false;
                 if (baseline.empty()) baseline.assign(out, out + rows * dim);
@@ -142,5 +143,6 @@ bool check(int start) {
 int main() {
     int n = 0;
     if (cudaGetDeviceCount(&n) != cudaSuccess || !n) return 77;
-    return check(3070) && check(8192) ? 0 : 1;
+    // The donor has no record, but its ordinal is a valid compact record index.
+    return check(3070, 0) && check(8192, lastkv::donor) ? 0 : 1;
 }

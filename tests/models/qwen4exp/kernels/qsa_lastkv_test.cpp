@@ -117,7 +117,9 @@ using lastkv_oracle::reference;
 bool random_check() {
     constexpr int pages = pos / 4 + 1, slots = lastkv::ring / 4;
     constexpr int cells = (pages + slots) * 4, plane = cells * 512;
-    auto* w = allocate<lastkv::Weights>(1);
+    // The final compact record comes after the donor ordinal. Never skip it a second time.
+    constexpr int index = lastkv::consumers - 1;
+    auto* w = allocate<lastkv::Weights>(index + 1);
     auto* q = allocate<float>(16 * 256);
     auto* y = allocate<float>(16 * 256);
     auto* ids = allocate<int>(width);
@@ -131,7 +133,7 @@ bool random_check() {
     std::uniform_real_distribution<float> sample(-1, 1);
     std::vector<float> record(sizeof(*w) / sizeof(float));
     for (float& x : record) x = sample(rng) * 0.08f;
-    std::memcpy(w, record.data(), sizeof(*w));
+    std::memcpy(w + index, record.data(), sizeof(*w));
     for (int i = 0; i < 16 * 256; ++i) q[i] = sample(rng);
     for (int i = 0; i < 2048; ++i) ids[i] = i / 4 * 16 + i % 4;
     for (int i = 2048; i < width; ++i) ids[i] = 8192 + i - 2048;
@@ -155,7 +157,7 @@ bool random_check() {
             }
         }
     double expected[16 * 256];
-    for (int h = 0; h < 16; ++h) reference(*w, h, q + h * 256, ids, data.data(), expected + h * 256);
+    for (int h = 0; h < 16; ++h) reference(w[index], h, q + h * 256, ids, data.data(), expected + h * 256);
     auto* scratch = allocate<float>(words_per_row());
     auto* prefix = allocate<int>(width);
     auto* zero = allocate<float>(16 * 256);
@@ -176,7 +178,7 @@ bool random_check() {
         QsaAttnPools history = local;
         history.page_table = table + pages;
         const auto* weights = reinterpret_cast<const float*>(w);
-        lastkv::decode(weights, 0, local, history, ids, step, width, 1, q, scratch, y, nullptr);
+        lastkv::decode(weights, index, local, history, ids, step, width, 1, q, scratch, y, nullptr);
         if (cudaDeviceSynchronize() != cudaSuccess) return false;
         double worst = 0, norm = 0, delta = 0;
         for (int j = 0; j < 16 * 256; ++j) {
@@ -194,7 +196,7 @@ bool random_check() {
         for (int n : {width, 1, 0}) {
             step[kStepPos] = std::max(n - 1, 0);
             step[kStepWidth] = n;
-            lastkv::decode(weights, 0, history, history, prefix, step, width, 1, zero, scratch, y, nullptr);
+            lastkv::decode(weights, index, history, history, prefix, step, width, 1, zero, scratch, y, nullptr);
             if (cudaDeviceSynchronize() != cudaSuccess) return false;
             for (int j = 0; j < 16 * 256; ++j) {
                 const int d = (j / (8 * 256)) * 256 + j % 256;
