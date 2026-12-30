@@ -1,5 +1,6 @@
 #include "basalt/models/qwen4exp/kernels/lastkv_prompt.hpp"
 #include "lastkv_common.cuh"
+#include "basalt/kernels/cuda_launch.hpp"
 
 #include <cuda_bf16.h>
 #include <algorithm>
@@ -7,7 +8,7 @@
 namespace basalt::kernels::lastkv {
 namespace {
 
-constexpr int batch = 4;
+constexpr int batch = 8;
 
 struct Row {
     float donor[512];   // projected query, then the two weighted value heads
@@ -28,7 +29,7 @@ __device__ void project(const float (&x)[batch][M], const float (&w)[M][N], int 
 
 struct Query {
     float x[batch][192], hidden[batch][128], linear[batch][384], sum[8];
-    float key[384][9];   // input-major key map transposed in strips, padded across shared-memory banks
+    float key[384][17];   // input-major key map transposed in strips, padded across shared-memory banks
 };
 
 template<class Q>
@@ -65,11 +66,11 @@ __device__ void query_rows(const Weights& w, int h, int first, int rows, const Q
     // Query times the transpose of the key map. Consecutive threads fetch
     // contiguous weights before switching to the output-column decomposition.
     float a[batch]{}, b[batch]{};
-    for (int i = 0; i < 192; i += 8) {
+    for (int i = 0; i < 192; i += 16) {
         __syncthreads();
 #pragma unroll
-        for (int j = t; j < 384 * 2; j += 256) {
-            const int col = j / 2, k = (j & 1) * 4;
+        for (int j = t; j < 384 * 4; j += 256) {
+            const int col = j / 4, k = (j & 3) * 4;
             const float4 z = *reinterpret_cast<const float4*>(&w.key[col][g * 192 + i + k]);
             s.key[col][k] = z.x;
             s.key[col][k + 1] = z.y;
@@ -78,7 +79,7 @@ __device__ void query_rows(const Weights& w, int h, int first, int rows, const Q
         }
         __syncthreads();
 #pragma unroll
-        for (int k = 0; k < 8; ++k) {
+        for (int k = 0; k < 16; ++k) {
 #pragma unroll
             for (int r = 0; r < batch; ++r) {
                 a[r] = fmaf(s.x[r][i + k], s.key[t][k], a[r]);
@@ -112,108 +113,132 @@ __global__ void query_kernel(const Weights* w, int head0, int rows, const Q* q, 
     query_rows(*w, head0 + blockIdx.y, blockIdx.x * batch, rows, q, scratch + blockIdx.y * rows, s);
 }
 
+template<int group>
 struct Group {
-    int row[capacity];
-    float prob[2][capacity], sum[8];
+    int row[capacity], first, last;
+    // All probabilities consumed by a value gather share one row.
+    alignas(16) float prob[capacity][group];
+    float sum[8];
 };
 
-// A pair of heads shares the page walk and the cache reads. Each warp keeps
-// both queries resident while it traverses its strided portion of the selection.
-template<bool Int8, class Q>
+// Do the two dot products in separate loops so only one set of queries is live.
+template<bool Far, bool Int8, int group, class Q>
+__device__ void scores(const QsaAttnPools& pool, const Q* q, int stride, Row* scratch, Group<group>& s,
+                       int n, float& mx) {
+    const int lane = threadIdx.x & 31;
+    static_assert(group == 2 || group == 8);
+    float x[group][Far ? 16 : 8];
+#pragma unroll
+    for (int h = 0; h < group; ++h) {
+#pragma unroll
+        for (int k = 0; k < (Far ? 16 : 8); ++k)
+            x[h][k] = Far ? scratch[h * stride].donor[lane + k * 32] : float(q[h * 256 + lane + k * 32]);
+    }
+    const int shared = s.last - s.first;
+    const int count = Far ? shared : n - shared;
+    for (int j = threadIdx.x / 32; j < count; j += 8) {
+        const int i = Far ? s.first + j : (j < s.first ? j : j + shared);
+        const int row = s.row[i];
+        float dot[group]{};
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const float a = read<Int8, true>(pool, row, lane + k * 32);
+            const float b = Far ? read<Int8, true>(pool, row + 4, lane + k * 32) : 0.f;
+#pragma unroll
+            for (int h = 0; h < group; ++h) {
+                dot[h] = fmaf(x[h][k], a, dot[h]);
+                if constexpr (Far) dot[h] = fmaf(x[h][k + 8], b, dot[h]);
+            }
+        }
+        // Each XOR stage halves the lanes needed per head. Keep the two
+        // halves of the head group in opposite lanes, preserving the sum tree.
+        constexpr int width = 32 / group;
+#pragma unroll
+        for (int k = group / 2; k; k >>= 1) {
+            const bool upper = (lane & (k * width)) != 0;
+#pragma unroll
+            for (int h = 0; h < k; ++h) {
+                const float keep = upper ? dot[h + k] : dot[h];
+                const float send = upper ? dot[h] : dot[h + k];
+                dot[h] = keep + __shfl_xor_sync(0xffffffff, send, k * width);
+            }
+        }
+#pragma unroll
+        for (int d = width / 2; d; d >>= 1) dot[0] += __shfl_xor_sync(0xffffffff, dot[0], d);
+        const float z = dot[0] * (1.f / 16);
+        if (lane % width == 0) s.prob[i][lane / width] = z;
+        mx = fmaxf(mx, z);
+    }
+}
+
+template<bool Int8, int group, class Q>
 __device__ void mix_rows(const QsaAttnPools& local, const QsaAttnPools& history, const int* ids,
-                         int pos, int n, int g, const Q* q, int stride, Row* scratch, Group& s) {
-    const int t = threadIdx.x, lane = t & 31;
-    float query[2][8], projected[2][16];
-#pragma unroll
-    for (int h = 0; h < 2; ++h) {
-#pragma unroll
-        for (int k = 0; k < 8; ++k) query[h][k] = float(q[h * 256 + lane + k * 32]);
-#pragma unroll
-        for (int k = 0; k < 16; ++k) projected[h][k] = scratch[h * stride].donor[lane + k * 32];
+                         int pos, int n, int g, const Q* q, int stride, Row* scratch, Group<group>& s) {
+    const int t = threadIdx.x;
+    const int recent = max(sink, pos - window + 1);
+    // Selected IDs are ascending. Keep the original softmax indices and the order
+    // within each value sum even if a boundary falls inside a page.
+    for (int i = t; i <= n; i += 256) {
+        const int prev = i ? ids[i - 1] : -1, cell = i < n ? ids[i] : 0x7fffffff;
+        if (prev < sink && cell >= sink) s.first = i;
+        if (prev < recent && cell >= recent) s.last = i;
+        if (i < n) s.row[i] = pool_row(local, history, cell, g, cell >= sink && cell < recent);
     }
-    float mx[2] = {-CUDART_INF_F, -CUDART_INF_F};
-    for (int i = t / 32; i < n; i += 8) {
-        const int cell = ids[i];
-        const bool far = cell >= sink && cell <= pos - window;
-        const int row = pool_row(local, history, cell, g, far);
-        float score[2]{};
-        if (far) {
+    __syncthreads();
+    float mx = -CUDART_INF_F;
+    scores<false, Int8>(local, q, stride, scratch, s, n, mx);
+    scores<true, Int8>(history, q, stride, scratch, s, n, mx);
+    float inv[group];
 #pragma unroll
-            for (int k = 0; k < 8; ++k) {
-                const float a = read<Int8, true>(history, row, lane + k * 32);
-                const float b = read<Int8, true>(history, row + 4, lane + k * 32);
-#pragma unroll
-                for (int h = 0; h < 2; ++h) {
-                    score[h] = fmaf(projected[h][k], a, score[h]);
-                    score[h] = fmaf(projected[h][k + 8], b, score[h]);
-                }
-            }
-        } else {
-#pragma unroll
-            for (int k = 0; k < 8; ++k) {
-                const float a = read<Int8, true>(local, row, lane + k * 32);
-#pragma unroll
-                for (int h = 0; h < 2; ++h) score[h] = fmaf(query[h][k], a, score[h]);
-            }
-        }
-        if (!lane) s.row[i] = far ? ~row : row;
-#pragma unroll
-        for (int h = 0; h < 2; ++h) {
-            const float x = warp(score[h]) * (1.f / 16);
-            if (!lane) s.prob[h][i] = x;
-            mx[h] = fmaxf(mx[h], x);
-        }
-    }
-    float inv[2];
-#pragma unroll
-    for (int h = 0; h < 2; ++h) {
-        const float high = reduce<true>(mx[h], s.sum);
+    for (int h = 0; h < group; ++h) {
+        const float high = reduce<true>(__shfl_sync(0xffffffff, mx, h * (32 / group)), s.sum);
         float total = 0;
         for (int i = t; i < n; i += 256) {
-            float x = expf(s.prob[h][i] - high);
-            s.prob[h][i] = x;
+            const float x = expf(s.prob[i][h] - high);
+            s.prob[i][h] = x;
             total += x;
         }
         inv[h] = 1.f / reduce<false>(total, s.sum);
     }
-    float own[2]{}, a[2]{}, b[2]{};
+    float own[group]{}, a[group]{}, b[group]{};
 #pragma unroll 8
-    for (int i = 0; i < n; ++i) {
-        int row = s.row[i];
-        if (row >= 0) {
-            const float v = read<Int8, false>(local, row, t);
+    for (int j = 0; j < n - (s.last - s.first); ++j) {
+        const int i = j < s.first ? j : j + s.last - s.first;
+        const float v = read<Int8, false>(local, s.row[i], t);
 #pragma unroll
-            for (int h = 0; h < 2; ++h) own[h] = fmaf(s.prob[h][i], v, own[h]);
-        } else {
-            const float v = read<Int8, false>(history, ~row, t);
-            const float u = read<Int8, false>(history, (~row) + 4, t);
+        for (int h = 0; h < group; ++h) own[h] = fmaf(s.prob[i][h], v, own[h]);
+    }
+#pragma unroll 8
+    for (int i = s.first; i < s.last; ++i) {
+        const float v = read<Int8, false>(history, s.row[i], t);
+        const float u = read<Int8, false>(history, s.row[i] + 4, t);
 #pragma unroll
-            for (int h = 0; h < 2; ++h) {
-                a[h] = fmaf(s.prob[h][i], v, a[h]);
-                b[h] = fmaf(s.prob[h][i], u, b[h]);
-            }
+        for (int h = 0; h < group; ++h) {
+            a[h] = fmaf(s.prob[i][h], v, a[h]);
+            b[h] = fmaf(s.prob[i][h], u, b[h]);
         }
     }
 #pragma unroll
-    for (int h = 0; h < 2; ++h) {
+    for (int h = 0; h < group; ++h) {
         scratch[h * stride].own[t] = own[h] * inv[h];
         scratch[h * stride].donor[t] = a[h] * inv[h];
         scratch[h * stride].donor[t + 256] = b[h] * inv[h];
     }
 }
 
-template<bool Int8, class Q>
-__global__ void mix_kernel(QsaAttnPools local, QsaAttnPools history, const int* ids, const int* steps,
+template<bool Int8, int group, class Q>
+__global__ void __launch_bounds__(256, 1) mix_kernel(QsaAttnPools local, QsaAttnPools history, const int* ids, const int* steps,
                            int cap, int head0, int rows, const Q* q, Row* scratch) {
-    __shared__ Group s;
-    const int token = blockIdx.x, h = head0 + blockIdx.y * 2;
+    extern __shared__ __align__(16) unsigned char buffer[];
+    auto& s = *reinterpret_cast<Group<group>*>(buffer);
+    const int token = blockIdx.x, h = head0 + blockIdx.y * group;
     const int* step = steps + token * kStepCount;
     mix_rows<Int8>(local, history, ids + token * cap, step[kStepPos], step[kStepWidth], h / 8,
-                   q + (token * 16 + h) * 256, rows, scratch + blockIdx.y * 2 * rows + token, s);
+                   q + (token * 16 + h) * 256, rows, scratch + blockIdx.y * group * rows + token, s);
 }
 
 struct Output {
-    float x[batch][192], history[batch][512], hidden[batch][128], linear[batch][256], sum[8];
+    float x[batch][192], history[batch][512], hidden[batch][128], sum[8];
 };
 
 template<class Q>
@@ -246,14 +271,12 @@ __device__ void output_rows(const Weights& w, int h, int first, int rows, const 
     }
     float value[batch]{};
     project(s.history, w.value, (h / 8) * 256 + t, value);
-#pragma unroll
-    for (int r = 0; r < batch; ++r) s.linear[r][t] = value[r];
     __syncthreads();
     float delta[batch]{};
     project(s.hidden, w.o2[h], t, delta);
 #pragma unroll
     for (int r = 0; r < batch; ++r) {
-        const float gain = rms<256>(s.linear[r], s.sum);
+        const float gain = sqrtf(reduce(fmaf(value[r], value[r], 0.f), s.sum) / 256 + 1e-6f);
         const int i = first + r;
         if (i < rows) {
             const int base = (i * 16 + h) * 256;
@@ -280,32 +303,36 @@ bool prompt(const float* weights, int record, const QsaAttnPools& local, const Q
     const auto* w = reinterpret_cast<const Weights*>(weights) + record;
     auto* scratch = reinterpret_cast<Row*>(workspace);
     auto cs = (cudaStream_t) stream;
-    // In tiny workspaces, divide heads into pairs. In larger workspaces, tile whole tokens.
-    const int head_tile = (int) std::min<uint64_t>(heads / 2, bytes / (2 * sizeof(Row))) * 2;
-    const int tile = (int) std::min<uint64_t>(rows, bytes / (head_tile * sizeof(Row)));
-    auto launch = [&](auto* query) {
-        using Ptr = decltype(query);
+    // One block per KV head reuses the selected rows for its eight queries. A tiny workspace may only hold a pair.
+    auto launch = [&]<int group, bool Int8, class Q>(const Q* query) {
+        constexpr size_t shared = sizeof(Group<group>);
+        if (cuda_launch::ensure_dynamic_smem<mix_kernel<Int8, group, Q>>(shared) != cudaSuccess) return false;
+        const int head_tile = (int) std::min<uint64_t>(heads / group, bytes / (group * sizeof(Row))) * group;
+        const int limit = (int) std::min<uint64_t>(rows, bytes / (head_tile * sizeof(Row)));
+        // Spread short tails over the other launches instead of leaving a nearly empty grid.
+        const int parts = (rows + limit - 1) / limit;
+        const int tile = std::min(limit, ((rows + batch * parts - 1) / (batch * parts)) * batch);
         for (int begin = 0; begin < rows; begin += tile) {
             const int count = std::min(tile, rows - begin);
             const int offset = begin * heads * 256;
             for (int h = 0; h < heads; h += head_tile) {
                 const int n = std::min(head_tile, heads - h);
-                const dim3 proj((count + batch - 1) / batch, n), mix(count, n / 2);
+                const dim3 proj((count + batch - 1) / batch, n), mix(count, n / group);
                 query_kernel<<<proj, 256, 0, cs>>>(w, h, count, query + offset, scratch);
-                if (local.k_q)
-                    mix_kernel<true><<<mix, 256, 0, cs>>>(local, history, ids + begin * cap,
-                        steps + begin * kStepCount, cap, h, count, query + offset, scratch);
-                else
-                    mix_kernel<false><<<mix, 256, 0, cs>>>(local, history, ids + begin * cap,
-                        steps + begin * kStepCount, cap, h, count, query + offset, scratch);
-                output_kernel<<<proj, 256, 0, cs>>>(w, h, count, query + offset, static_cast<Ptr>(gate) + 2 * offset,
+                mix_kernel<Int8, group><<<mix, 256, shared, cs>>>(local, history, ids + begin * cap,
+                    steps + begin * kStepCount, cap, h, count, query + offset, scratch);
+                output_kernel<<<proj, 256, 0, cs>>>(w, h, count, query + offset, static_cast<const Q*>(gate) + 2 * offset,
                     scratch, reinterpret_cast<half*>(out) + offset);
             }
         }
+        return true;
     };
-    if (bf16) launch(static_cast<const __nv_bfloat16*>(q));
-    else launch(static_cast<const float*>(q));
-    return true;
+    auto run = [&](auto* query) {
+        if (bytes >= 8 * sizeof(Row))
+            return local.k_q ? launch.template operator()<8, true>(query) : launch.template operator()<8, false>(query);
+        return local.k_q ? launch.template operator()<2, true>(query) : launch.template operator()<2, false>(query);
+    };
+    return bf16 ? run(static_cast<const __nv_bfloat16*>(q)) : run(static_cast<const float*>(q));
 }
 
 }  // namespace basalt::kernels::lastkv

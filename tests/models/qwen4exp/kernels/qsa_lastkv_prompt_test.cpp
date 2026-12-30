@@ -34,7 +34,7 @@ struct Buffers {
 
 bool check(int start, int index) {
     constexpr int dim = 16 * 256, cap = 2051;
-    constexpr int rows = 7;
+    constexpr int rows = 11;   // one full projection tile and a tail
     constexpr size_t bytes = rows * dim * 3 * sizeof(float);
     constexpr int slots = lastkv::ring / 4;
     const int pages = (start + rows + 3) / 4, plane = (pages + slots) * 4 * 512;
@@ -89,6 +89,15 @@ bool check(int start, int index) {
         auto* selected = ids + r * cap;
         for (int i = 0; i < 2048; ++i) selected[i] = i / 4 * (start < 4096 ? 4 : 16) + i % 4;
         for (int i = 2048; i < n; ++i) selected[i] = pos + 1 - (n - i);
+        if (start == 8192 && r >= 6) {
+            // Donor only, recent only, sink only, and a page split by the window.
+            int first = 0;
+            if (r == 6) { first = lastkv::sink; n = lastkv::window; }
+            if (r == 7) { first = pos - lastkv::window + 1; n = lastkv::window; }
+            if (r == 8) n = lastkv::sink;
+            if (r >= 9) { first = (pos - lastkv::window) / 4 * 4; n = 4; }
+            for (int i = 0; i < n; ++i) selected[i] = first + i;
+        }
         steps[r * kStepCount + kStepPos] = pos;
         steps[r * kStepCount + kStepWidth] = n;
         for (int h = 0; h < 16; ++h) {
@@ -114,7 +123,7 @@ bool check(int start, int index) {
         for (bool bf : {false, true}) {
             const void* query = bf ? static_cast<void*>(qb) : q;
             const void* gate = bf ? static_cast<void*>(gb) : g;
-            for (size_t size : {bytes, bytes / 2, size_t(8192)}) {
+            for (size_t size : {bytes, bytes / 2, size_t(24576), size_t(8192)}) {
                 std::fill_n(out, rows * dim, 0xffff);
                 if (!lastkv::prompt(weights, index, local, history, ids, steps, cap, 4, rows,
                                     query, bf, gate, scratch, size, out, nullptr) ||

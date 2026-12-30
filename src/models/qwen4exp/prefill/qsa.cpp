@@ -589,10 +589,14 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v, bool kv_only) {
         void* plane = !g.native_dense && !tp_rows && !stq_o ? m.gemm.i8_plane() : nullptr;
         const bool shared = st.lastkv_donor && p0 + T > kernels::lastkv::sink + kernels::lastkv::window;
         if (shared) {
+            // Selection has finished. Reuse the larger of its two work areas for the projected rows.
+            const uint64_t scores_bytes = m.sel_batch * m.max_blocks * sizeof(float);
+            float* work = scores_bytes > m.attn_bytes ? m.sel_scores : m.attn;
             if (!kernels::lastkv::prompt(g.lastkv_weights, st.lastkv_record, pools, core::qsa_attn_pools(*st.lastkv_donor),
                                          m.sel_ids, m.steps_dev, m.cap, s.page_size, T,
                                          m.qsa_bf16 ? (const void*) m.qb : m.q, m.qsa_bf16,
-                                         m.qsa_bf16 ? (const void*) m.Qfb : m.Qf, m.attn, m.attn_bytes, m.attn_h, m.cs)) {
+                                         m.qsa_bf16 ? (const void*) m.Qfb : m.Qf, work,
+                                         std::max(scores_bytes, m.attn_bytes), m.attn_h, m.cs)) {
                 err = "LastKV prefill requires a valid adapter, 4-cell pages and attention workspace";
                 return false;
             }
