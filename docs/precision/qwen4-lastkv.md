@@ -79,6 +79,70 @@ divided by Preview PPL was 0.9956 ± 0.0018. The 410 short conversations account
 targets and never read shared history. Their paired changes of +0.00003 ± 0.00015 nats and
 −0.006 ± 0.027 percentage points were within the bootstrap error.
 
+## NVFP4 cache and expert calibration
+
+The [hybrid conversion](../model-file/qwen4-35b-a3b.md#hybrid-lastkv) supports two independent
+choices. `--kv nvfp4` stores rotated keys and values in the smaller format. `--expert-stats` uses
+calibration data when rounding the routed experts from BF16 to NVFP4. Both packs use the same
+dense tensors, tokenizer, output head and LastKV maps. Only the experts and metadata differ.
+
+For the calibrated pack, 120 SmolTalk, 80 non-English Aya and 60 SC2 examples supplied 165,677
+tokens. This is one tenth of the default conversation counts in `qwen4_expert_stats.py`.
+The BF16 Preview backbone streamed one layer of experts at a time and used the six-consumer
+history policy. Statistics came from the selected experts, excluding padding. The converter
+used its existing GPTQ rule with per-expert down-projection second moments. Of 10,240 experts,
+29 had no visits and used the layer prior. No 64-token span occurred in both calibration and
+evaluation. Neither the quality reference nor its prompts supplied calibration data.
+
+### Long prompts with RAM experts
+
+An 8 GiB RTX 5060 Ti held 1,024 experts on the GPU and the remaining 9,216 in system RAM.
+These are the same seven long conversations and ordinary BF16 reference as above. The table
+uses all 4,011 targets and full-vocabulary Basalt scores. Each uncertainty is one standard
+error over 2,000 conversation bootstrap samples. Changing placement can affect rounding, so
+compare rows within this table.
+
+| History | Expert rounding | KV | Mean KL (nats) | Top-1 agreement | PPL ratio |
+| --- | --- | --- | ---: | ---: | ---: |
+| Preview | Uncalibrated | NVFP4 | 0.4186 ± 0.0282 | 83.25 ± 0.60% | 1.535 ± 0.051 |
+| Hybrid | Uncalibrated | INT8 | 0.1877 ± 0.0154 | 89.28 ± 0.60% | 1.205 ± 0.025 |
+| Hybrid | Uncalibrated | NVFP4 | 0.1990 ± 0.0131 | 88.41 ± 0.49% | 1.224 ± 0.021 |
+| Hybrid | Calibrated | INT8 | 0.1877 ± 0.0132 | 89.25 ± 0.64% | 1.198 ± 0.022 |
+| Hybrid | Calibrated | NVFP4 | 0.1910 ± 0.0150 | 88.96 ± 0.61% | 1.202 ± 0.022 |
+
+For hybrid with NVFP4 KV, calibration changed KL by −0.00794 ± 0.00335 nats, agreement by
++0.55 ± 0.31 percentage points and PPL by a factor of 0.9825 ± 0.0064. On the four conversations
+held out of layer selection, the paired KL change was −0.00631 ± 0.00485 nats. With the same
+calibrated experts, switching from INT8 to NVFP4 KV changed KL by +0.00339 ± 0.00376 nats and
+agreement by −0.30 ± 0.21 percentage points. These few prompts leave substantial uncertainty.
+
+### Full suite with GPU experts
+
+The full suite used an RTX 5090 with all experts on the GPU and reused the INT8 hybrid
+control above. Each run used 32,768 context, 2,048-token prefill chunks, no speculation and
+the same top-256 scoring method. All 205,459 assistant targets contribute to KL and agreement.
+One target outside the reference top K is excluded from PPL. Basalt scores for missing reference
+IDs are bounded by the smallest listed log probability, so these KL values are approximate.
+
+| Hybrid expert rounding | KV | Mean KL (nats) | Top-1 agreement | PPL ratio |
+| --- | --- | ---: | ---: | ---: |
+| Uncalibrated | INT8 | 0.09212 ± 0.00430 | 92.417 ± 0.273% | 1.0746 ± 0.0037 |
+| Uncalibrated | NVFP4 | 0.09634 ± 0.00448 | 92.202 ± 0.282% | 1.0788 ± 0.0039 |
+| Calibrated | INT8 | 0.08935 ± 0.00429 | 92.595 ± 0.273% | 1.0697 ± 0.0036 |
+| Calibrated | NVFP4 | 0.09379 ± 0.00448 | 92.364 ± 0.280% | 1.0748 ± 0.0039 |
+
+Calibration improved KL with both caches. With INT8 KV the paired change was −0.00277 ± 0.00058
+nats and +0.178 ± 0.051 percentage points of agreement. With NVFP4 KV it was −0.00254 ± 0.00060
+nats and +0.162 ± 0.048 points. The improvement was concentrated in the short conversations.
+On the seven long examples alone the corresponding KL changes were +0.00078 ± 0.00388 and
++0.00203 ± 0.00470 nats. The long-prompt gain from calibration on the smaller card did not
+repeat with all experts on the GPU.
+
+For the closest match on this suite, use the calibrated pack with INT8 KV. On that pack,
+NVFP4 KV increased KL by 0.00444 ± 0.00039 nats, reduced agreement by 0.231 ± 0.039
+percentage points and multiplied PPL by 1.00477 ± 0.00059. It saves 254 MiB per session
+at 131,072 tokens. The six adapters occupy the same 90.4 MiB with either cache.
+
 ## Comparing builds
 
 Use `--reproducible` for greedy replays and keep the expert placement and prefill chunk size fixed.
