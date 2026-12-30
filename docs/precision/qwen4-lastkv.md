@@ -1,5 +1,7 @@
 # LastKV Preview precision
 
+See the [final evaluation](qwen4-lastkv-evaluation.md) for the deployment recommendation and GPU measurements.
+
 The [Preview pack](../model-file/qwen4-35b-a3b.md#experimental-lastkv-preview) changes how indexed attention
 uses history. A short prompt can exercise only the local cache. For a comparison, include queries at and
 beyond position 3,072 and continue past the first page reuse at 5,120.
