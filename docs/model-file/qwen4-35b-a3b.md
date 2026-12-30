@@ -79,10 +79,17 @@ The local allocation includes another 2,048 slots for writes during prefill. Chu
 so a layer before 27 can always read the donor history from previous chunks. The first shared position is
 query 3,072 (zero-based). Use a longer prompt to exercise this path.
 
+The FP32 maps occupy 135.6 MiB on the GPU. For a single fully resident session the smaller cache
+offsets that cost at about 20,100 allocated tokens with INT8 KV or 12,800 with FP16. For example,
+at 131,072 tokens the INT8 session layout drops from 1,582.4 to 441.9 MiB, before adding the maps.
+This compares session layouts at equal capacity. Actual device use also depends on scratch space,
+expert placement and how many pages an ordinary elastic cache has committed.
+
 Use one GPU and one request at a time, with resident `fp16` or `int8` KV and speculation off.
 Prompt and conversation reuse are disabled because the rolling pages cannot restore an arbitrary prefix.
 The ordinary Qwen4 BF16 quality reference measures the combined effect of the model change and conversion.
-Testing conversion alone requires a reference from the same LastKV checkpoint.
+Use a matching BF16 LastKV reference to check conversion and runtime precision. See the
+[long-context comparisons](../precision/qwen4-lastkv.md) for both references.
 
 ## The 8-bit pack
 
