@@ -113,8 +113,13 @@ __global__ void query_kernel(const Weights* w, int head0, int rows, const Q* q, 
     query_rows(*w, head0 + blockIdx.y, blockIdx.x * batch, rows, q, scratch + blockIdx.y * rows, s);
 }
 
-template<int group>
-struct Group {
+template<int Mode> struct Decoded {};
+template<> struct Decoded<4> {
+    float value[256][16];
+};
+
+template<int group, int Mode>
+struct Group : Decoded<Mode> {
     int row[capacity], first, last;
     // All probabilities consumed by a value gather share one row.
     union {
@@ -124,9 +129,23 @@ struct Group {
     float sum[8];
 };
 
+// NVFP4 pairs low/high nibbles 16 lanes apart. Fetch only that lane's scale
+// byte and code byte, then index the exact E4M3 × E2M1 products.
+template<int Mode, bool Key, int group>
+__device__ __forceinline__ float gather(const Group<group, Mode>& s, const QsaAttnPools& pool, int row, int d) {
+    if constexpr (Mode == 4) {
+        const auto* b = (Key ? pool.k_q4 : pool.v_q4) + (size_t(row) * 8 + (d >> 5)) * sizeof(block_q4_0);
+        const unsigned hi = (d >> 4) & 1;
+        const unsigned code = (b[2 + (d & 15)] >> (hi * 4)) & 15;
+        return s.value[b[hi]][code];
+    } else {
+        return read<Mode, Key>(pool, row, d);
+    }
+}
+
 // Do the two dot products in separate loops so only one set of queries is live.
 template<bool Far, int Mode, int group, class Q>
-__device__ void scores(const QsaAttnPools& pool, const Q* q, int stride, Row* scratch, Group<group>& s,
+__device__ void scores(const QsaAttnPools& pool, const Q* q, int stride, Row* scratch, Group<group, Mode>& s,
                        int n, float& mx) {
     const int lane = threadIdx.x & 31;
     static_assert(group == 2 || group == 8);
@@ -152,8 +171,8 @@ __device__ void scores(const QsaAttnPools& pool, const Q* q, int stride, Row* sc
         float dot[group]{};
 #pragma unroll
         for (int k = 0; k < 8; ++k) {
-            const float a = read<Mode, true>(pool, row, lane + k * 32);
-            const float b = Far ? read<Mode, true>(pool, row + 4, lane + k * 32) : 0.f;
+            const float a = gather<Mode, true>(s, pool, row, lane + k * 32);
+            const float b = Far ? gather<Mode, true>(s, pool, row + 4, lane + k * 32) : 0.f;
 #pragma unroll
             for (int h = 0; h < group; ++h) {
                 dot[h] = fmaf(x[h][0][k], a, dot[h]);
@@ -183,9 +202,14 @@ __device__ void scores(const QsaAttnPools& pool, const Q* q, int stride, Row* sc
 
 template<int Mode, int group, class Q>
 __device__ void mix_rows(const QsaAttnPools& local, const QsaAttnPools& history, const int* ids,
-                         int pos, int n, int g, const Q* q, int stride, Row* scratch, Group<group>& s) {
+                         int pos, int n, int g, const Q* q, int stride, Row* scratch, Group<group, Mode>& s) {
     const int t = threadIdx.x;
     const int recent = max(sink, pos - window + 1);
+    if constexpr (Mode == 4) {
+#pragma unroll
+        for (int i = t; i < 256 * 16; i += 256)
+            s.value[i >> 4][i & 15] = kv4_e2m1_value14(i & 15) * (kv4_e4m3_value(i >> 4) * 16384.f);
+    }
     // Selected IDs are ascending. Keep the original softmax indices and the order
     // within each value sum even if a boundary falls inside a page.
     for (int i = t; i <= n; i += 256) {
@@ -214,14 +238,14 @@ __device__ void mix_rows(const QsaAttnPools& local, const QsaAttnPools& history,
 #pragma unroll 8
     for (int j = 0; j < n - (s.last - s.first); ++j) {
         const int i = j < s.first ? j : j + s.last - s.first;
-        const float v = read<Mode, false>(local, s.row[i], t);
+        const float v = gather<Mode, false>(s, local, s.row[i], t);
 #pragma unroll
         for (int h = 0; h < group; ++h) own[h] = fmaf(s.prob[i][h], v, own[h]);
     }
 #pragma unroll 8
     for (int i = s.first; i < s.last; ++i) {
-        const float v = read<Mode, false>(history, s.row[i], t);
-        const float u = read<Mode, false>(history, s.row[i] + 4, t);
+        const float v = gather<Mode, false>(s, history, s.row[i], t);
+        const float u = gather<Mode, false>(s, history, s.row[i] + 4, t);
 #pragma unroll
         for (int h = 0; h < group; ++h) {
             a[h] = fmaf(s.prob[i][h], v, a[h]);
@@ -260,7 +284,7 @@ template<int Mode, int group, class Q>
 __global__ void __launch_bounds__(256, 1) mix_kernel(QsaAttnPools local, QsaAttnPools history, const int* ids, const int* steps,
                            int cap, int head0, int rows, const Q* q, Row* scratch) {
     extern __shared__ __align__(16) unsigned char buffer[];
-    auto& s = *reinterpret_cast<Group<group>*>(buffer);
+    auto& s = *reinterpret_cast<Group<group, Mode>*>(buffer);
     const int token = blockIdx.x, h = head0 + blockIdx.y * group;
     const int* step = steps + token * kStepCount;
     mix_rows<Mode>(local, history, ids + token * cap, step[kStepPos], step[kStepWidth], h / 8,
@@ -335,7 +359,7 @@ bool prompt(const float* weights, int record, const QsaAttnPools& local, const Q
     auto cs = (cudaStream_t) stream;
     // One block per KV head reuses the selected rows for its eight queries. A tiny workspace may only hold a pair.
     auto launch = [&]<int group, int Mode, class Q>(const Q* query) {
-        constexpr size_t shared = sizeof(Group<group>);
+        constexpr size_t shared = sizeof(Group<group, Mode>);
         if (cuda_launch::ensure_dynamic_smem<mix_kernel<Mode, group, Q>>(shared) != cudaSuccess) return false;
         const int head_tile = (int) std::min<uint64_t>(heads / group, bytes / (group * sizeof(Row))) * group;
         const int limit = (int) std::min<uint64_t>(rows, bytes / (head_tile * sizeof(Row)));

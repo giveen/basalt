@@ -13,7 +13,6 @@ add_library(model_qwen4exp_kernels STATIC
   src/models/qwen4exp/kernels/gr.cu
   src/models/qwen4exp/kernels/gdn.cu
   src/models/qwen4exp/kernels/qsa.cu
-  src/models/qwen4exp/kernels/lastkv.cu
   src/models/qwen4exp/kernels/lastkv_prompt.cu
   src/models/qwen4exp/kernels/native_gr_norm.cu
   src/models/qwen4exp/kernels/native_moe.cu
@@ -71,6 +70,7 @@ endif()
 # src is added to its includes for the shared fp4_cvt.cuh.
 add_library(model_qwen4exp_prompt_attn STATIC src/models/qwen4exp/kernels/qsa_prompt_attn.cu
             src/models/qwen4exp/kernels/qsa_dec_attn.cu
+            src/models/qwen4exp/kernels/lastkv.cu
             src/models/qwen4exp/kernels/qsa_prompt_union.cu)
 set_target_properties(model_qwen4exp_prompt_attn PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
 target_include_directories(model_qwen4exp_prompt_attn PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)

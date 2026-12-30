@@ -1,4 +1,5 @@
 #include "lastkv_common.cuh"
+#include "kernels/cuda/fp4_cvt.cuh"
 
 namespace basalt::kernels::lastkv {
 namespace {
@@ -122,6 +123,41 @@ struct Chunk {
     int row[mixed_chunk];
 };
 
+// Each half warp reads one 18-byte block. Decode both nibbles at their
+// own scales. E2M1 * E4M3 products are exactly representable as FP16.
+template<int Mode, bool Key>
+__device__ __forceinline__ void read8(const QsaAttnPools& p, int row, int lane, float (&v)[8]) {
+    if constexpr (Mode == 4) {
+        const uint8_t* src = (Key ? p.k_q4 : p.v_q4) + (size_t) row * 8 * sizeof(block_q4_0);
+        __half2 scales[4];
+        uint32_t codes = 0;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const uint8_t* block = src + (2 * i + (lane >> 4)) * sizeof(block_q4_0);
+            scales[i] = nv4_scale_pair(*reinterpret_cast<const uint16_t*>(block));
+            codes |= uint32_t(block[2 + (lane & 15)]) << (8 * i);
+        }
+        uint32_t pair[4];
+        e2m1x8_f16x2(codes, pair);
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const __half2 decoded = __hmul2(*reinterpret_cast<const __half2*>(&pair[i]), scales[i]);
+            uint32_t u = *reinterpret_cast<const uint32_t*>(&decoded);
+            if constexpr (Key) {
+                // Restore the scalar kernel's lane layout before the FP32 dot.
+                const uint32_t other = __shfl_xor_sync(0xffffffffu, u, 16);
+                u = __byte_perm(u, other, (lane & 16) ? 0x3276u : 0x5410u);
+            }
+            const float2 f = __half22float2(*reinterpret_cast<const __half2*>(&u));
+            v[2 * i] = f.x;
+            v[2 * i + 1] = f.y;
+        }
+    } else {
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) v[j] = read<Mode, Key>(p, row, lane + j * 32);
+    }
+}
+
 template<bool History, int Mode>
 __device__ void partial(const float* q, const QsaAttnPools& local, const QsaAttnPools& history, const int* ids,
                         int pos, int n, int h, int part, DecodeHead& scratch, Chunk& sm) {
@@ -147,15 +183,19 @@ __device__ void partial(const float* q, const QsaAttnPools& local, const QsaAttn
         bool far = History && id >= sink && id <= pos - window;
         const int r = pool_row(local, history, id, h / 8, far);
         float score = 0;
+        float a[8], b[8];
         if (far) {
+            read8<Mode, true>(history, r, lane, a);
+            read8<Mode, true>(history, r + 4, lane, b);
             #pragma unroll
             for (int j = 0; j < 8; ++j) {
-                score += query[1][j] * read<Mode, true>(history, r, lane + j * 32);
-                score += query[2][j] * read<Mode, true>(history, r + 4, lane + j * 32);
+                score += query[1][j] * a[j];
+                score += query[2][j] * b[j];
             }
         } else {
+            read8<Mode, true>(local, r, lane, a);
             #pragma unroll
-            for (int j = 0; j < 8; ++j) score += query[0][j] * read<Mode, true>(local, r, lane + j * 32);
+            for (int j = 0; j < 8; ++j) score += query[0][j] * a[j];
         }
         score = warp(score) * (1.f / 16);
         if (!lane) {
@@ -173,15 +213,19 @@ __device__ void partial(const float* q, const QsaAttnPools& local, const QsaAttn
     for (int i = group; i < count; i += 8) {
         int r = sm.row[i];
         float weight = sm.p[i];
+        float a[8], b[8];
         if (History && r < 0) {
+            read8<Mode, false>(history, ~r, lane, a);
+            read8<Mode, false>(history, (~r) + 4, lane, b);
             #pragma unroll
             for (int j = 0; j < 8; ++j) {
-                acc[1][j] += weight * read<Mode, false>(history, ~r, lane + j * 32);
-                acc[2][j] += weight * read<Mode, false>(history, (~r) + 4, lane + j * 32);
+                acc[1][j] += weight * a[j];
+                acc[2][j] += weight * b[j];
             }
         } else {
+            read8<Mode, false>(local, r, lane, a);
             #pragma unroll
-            for (int j = 0; j < 8; ++j) acc[0][j] += weight * read<Mode, false>(local, r, lane + j * 32);
+            for (int j = 0; j < 8; ++j) acc[0][j] += weight * a[j];
         }
     }
     #pragma unroll
@@ -199,7 +243,10 @@ __device__ void partial(const float* q, const QsaAttnPools& local, const QsaAttn
         float total = 0;
         #pragma unroll
         for (int j = 0; j < 8; ++j) total += sm.values[j][k][t];
-        dst[k * 256 + t] = total;
+        // Values kept their pair layout through both reductions. Swap bits
+        // 4 (warp half) and 5 (nibble) only at the final scatter.
+        const int d = Mode == 4 ? (t & ~48) | ((t & 16) << 1) | ((t & 32) >> 1) : t;
+        dst[k * 256 + d] = total;
     }
 }
 
