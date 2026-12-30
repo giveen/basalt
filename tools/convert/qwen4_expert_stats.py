@@ -65,9 +65,9 @@ def main():
     tok = AutoTokenizer.from_pretrained(a.model, trust_remote_code=True)
     prompts = []
     for c in conversations(a.data, a.chat, a.multi, a.code):
-        ids = tok.apply_chat_template(c, tokenize=True, add_generation_prompt=False, reasoning_effort="off")
-        ids = list(ids["input_ids"] if isinstance(ids, dict) else ids)[:MAXLEN]
-        prompts.append({"prompt_token_ids": ids})
+        ids = tok.apply_chat_template(c, tokenize=True, add_generation_prompt=False, reasoning_effort="off",
+                                      return_dict=False)
+        prompts.append({"prompt_token_ids": list(ids[:MAXLEN])})
     print(f"{len(prompts)} conversations, {sum(len(p['prompt_token_ids']) for p in prompts)} tokens", flush=True)
 
     idx = json.load(open(f"{a.model}/model.safetensors.index.json"))["weight_map"]
