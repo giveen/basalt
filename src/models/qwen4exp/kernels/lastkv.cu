@@ -122,7 +122,7 @@ struct Chunk {
     int row[mixed_chunk];
 };
 
-template<bool History, bool Int8>
+template<bool History, int Mode>
 __device__ void partial(const float* q, const QsaAttnPools& local, const QsaAttnPools& history, const int* ids,
                         int pos, int n, int h, int part, DecodeHead& scratch, Chunk& sm) {
     const int t = threadIdx.x, lane = t % 32, group = t / 32;
@@ -131,6 +131,16 @@ __device__ void partial(const float* q, const QsaAttnPools& local, const QsaAttn
     int begin = part * width;
     if (begin >= n) return;
     int count = min(width, n - begin);
+    // Adapters work in the unrotated basis. Match each KV head only after
+    // projecting the two donor queries, before the shared softmax.
+    float query[planes][8];
+    #pragma unroll
+    for (int k = 0; k < planes; ++k) {
+        const float* x = k == 0 ? q : scratch.mixed.donor + (k - 1) * 256;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) query[k][j] = x[lane + j * 32];
+        if constexpr (Mode == 4) fwht256_regs(query[k], lane, 1.f / 16);
+    }
     float high = -CUDART_INF_F;
     for (int i = group; i < count; i += 8) {
         int id = ids[begin + i];
@@ -139,13 +149,13 @@ __device__ void partial(const float* q, const QsaAttnPools& local, const QsaAttn
         float score = 0;
         if (far) {
             #pragma unroll
-            for (int d = lane; d < 256; d += 32) {
-                score += scratch.mixed.donor[d] * read<Int8, true>(history, r, d);
-                score += scratch.mixed.donor[d + 256] * read<Int8, true>(history, r + 4, d);
+            for (int j = 0; j < 8; ++j) {
+                score += query[1][j] * read<Mode, true>(history, r, lane + j * 32);
+                score += query[2][j] * read<Mode, true>(history, r + 4, lane + j * 32);
             }
         } else {
             #pragma unroll
-            for (int d = lane; d < 256; d += 32) score += q[d] * read<Int8, true>(local, r, d);
+            for (int j = 0; j < 8; ++j) score += query[0][j] * read<Mode, true>(local, r, lane + j * 32);
         }
         score = warp(score) * (1.f / 16);
         if (!lane) {
@@ -166,12 +176,12 @@ __device__ void partial(const float* q, const QsaAttnPools& local, const QsaAttn
         if (History && r < 0) {
             #pragma unroll
             for (int j = 0; j < 8; ++j) {
-                acc[1][j] += weight * read<Int8, false>(history, ~r, lane + j * 32);
-                acc[2][j] += weight * read<Int8, false>(history, (~r) + 4, lane + j * 32);
+                acc[1][j] += weight * read<Mode, false>(history, ~r, lane + j * 32);
+                acc[2][j] += weight * read<Mode, false>(history, (~r) + 4, lane + j * 32);
             }
         } else {
             #pragma unroll
-            for (int j = 0; j < 8; ++j) acc[0][j] += weight * read<Int8, false>(local, r, lane + j * 32);
+            for (int j = 0; j < 8; ++j) acc[0][j] += weight * read<Mode, false>(local, r, lane + j * 32);
         }
     }
     #pragma unroll
@@ -193,7 +203,7 @@ __device__ void partial(const float* q, const QsaAttnPools& local, const QsaAttn
     }
 }
 
-template<bool Int8>
+template<int Mode>
 __global__ void split(const float* q, QsaAttnPools local, QsaAttnPools history, const int* ids, const int* steps,
                       int cap, DecodeHead* scratch) {
     const int h = blockIdx.x % heads, part = blockIdx.x / heads, token = blockIdx.y;
@@ -202,12 +212,12 @@ __global__ void split(const float* q, QsaAttnPools local, QsaAttnPools history, 
     int pos = step[kStepPos], n = step[kStepWidth];
     __shared__ Chunk sm;
     if (pos >= sink + window)
-        partial<true, Int8>(q + row * 256, local, history, ids + token * cap, pos, n, h, part, scratch[row], sm);
+        partial<true, Mode>(q + row * 256, local, history, ids + token * cap, pos, n, h, part, scratch[row], sm);
     else
-        partial<false, Int8>(q + row * 256, local, history, ids + token * cap, pos, n, h, part, scratch[row], sm);
+        partial<false, Mode>(q + row * 256, local, history, ids + token * cap, pos, n, h, part, scratch[row], sm);
 }
 
-template<bool History>
+template<bool History, bool Fp4>
 __device__ void merge_parts(DecodeHead& scratch, int n, float* out) {
     constexpr int width = History ? mixed_chunk : local_chunk;
     constexpr int planes = History ? 3 : 1;
@@ -236,18 +246,38 @@ __device__ void merge_parts(DecodeHead& scratch, int n, float* out) {
         #pragma unroll
         for (int k = 0; k < planes; ++k) y[k] += weights[j] * p[k * 256 + t];
     }
-    out[t] = y[0];
-    if constexpr (History) {
-        scratch.mixed.donor[t] = y[1];
-        scratch.mixed.donor[256 + t] = y[2];
+    if constexpr (Fp4) {
+        // Undo the value rotation once per output head, before the nonlinear
+        // donor adapter. Each warp owns one full 256-element vector.
+        __shared__ float mix[planes][256];
+        #pragma unroll
+        for (int k = 0; k < planes; ++k) mix[k][t] = y[k];
+        __syncthreads();
+        const int k = t / 32, lane = t % 32;
+        if (k < planes) {
+            float v[8];
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) v[j] = mix[k][lane + 32 * j];
+            fwht256_regs(v, lane, 1.f / 16);
+            float* dst = k == 0 ? out : scratch.mixed.donor + (k - 1) * 256;
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) dst[lane + j * 32] = v[j];
+        }
+    } else {
+        out[t] = y[0];
+        if constexpr (History) {
+            scratch.mixed.donor[t] = y[1];
+            scratch.mixed.donor[256 + t] = y[2];
+        }
     }
 }
 
+template<bool Fp4>
 __global__ void merge(DecodeHead* scratch, const int* steps, float* out) {
     int row = blockIdx.x, token = row / heads;
     const int* step = steps + token * kStepCount;
-    if (step[kStepPos] >= sink + window) merge_parts<true>(scratch[row], step[kStepWidth], out + row * 256);
-    else merge_parts<false>(scratch[row], step[kStepWidth], out + row * 256);
+    if (step[kStepPos] >= sink + window) merge_parts<true, Fp4>(scratch[row], step[kStepWidth], out + row * 256);
+    else merge_parts<false, Fp4>(scratch[row], step[kStepWidth], out + row * 256);
 }
 
 }  // namespace
@@ -261,9 +291,14 @@ void decode(const float* weights, int record, const QsaAttnPools& local, const Q
     projection_in<false><<<dim3(heads * 16, rows), 256, 0, cs>>>(w, q, steps, buffers);
     projection_out<false><<<dim3(heads * 12, rows), 256, 0, cs>>>(w, q, steps, buffers, out);
     dim3 grid(heads * local_parts, rows);
-    if (local.k_q) split<true><<<grid, 256, 0, cs>>>(q, local, history, ids, steps, cap, buffers);
-    else split<false><<<grid, 256, 0, cs>>>(q, local, history, ids, steps, cap, buffers);
-    merge<<<heads * rows, 256, 0, cs>>>(buffers, steps, out);
+    if (local.kv_fp4) {
+        split<4><<<grid, 256, 0, cs>>>(q, local, history, ids, steps, cap, buffers);
+        merge<true><<<heads * rows, 256, 0, cs>>>(buffers, steps, out);
+    } else {
+        if (local.k_q) split<1><<<grid, 256, 0, cs>>>(q, local, history, ids, steps, cap, buffers);
+        else split<0><<<grid, 256, 0, cs>>>(q, local, history, ids, steps, cap, buffers);
+        merge<false><<<heads * rows, 256, 0, cs>>>(buffers, steps, out);
+    }
     projection_in<true><<<dim3(heads * 12, rows), 256, 0, cs>>>(w, q, steps, buffers);
     projection_out<true><<<dim3(heads * 8, rows), 256, 0, cs>>>(w, q, steps, buffers, out);
 }

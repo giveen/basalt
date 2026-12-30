@@ -1,5 +1,5 @@
 // Check gated LastKV against the double precision oracle over unrecycled token IDs.
-// Projection tile size, query precision and page format must agree for these exact inputs.
+// Tile sizes and query precisions must agree, as must the exactly equivalent FP16 and INT8 pages.
 #include "basalt/models/qwen4exp/kernels/lastkv_prompt.hpp"
 #include "lastkv_oracle.hpp"
 
@@ -32,7 +32,7 @@ struct Buffers {
     }
 };
 
-bool check(int start, int index) {
+bool check(int start, int index, bool fp4) {
     constexpr int dim = 16 * 256, cap = 2051;
     constexpr int rows = 11;   // one full projection tile and a tail
     constexpr size_t bytes = rows * dim * 3 * sizeof(float);
@@ -52,9 +52,10 @@ bool check(int start, int index) {
     auto* codes = b.alloc<int8_t>(2 * plane);
     auto* scales = b.alloc<uint16_t>(plane / 64);
     auto* values = b.alloc<uint16_t>(2 * plane);
+    auto* packed = fp4 ? b.alloc<block_q4_0>(2 * plane / QK4_0) : nullptr;
     auto* scratch = b.alloc<float>(bytes / sizeof(float));
     if (!w || !q || !g || !qb || !gb || !out || !ids || !steps || !table || !codes || !scales ||
-        !values || !scratch) return false;
+        !values || (fp4 && !packed) || !scratch) return false;
     std::mt19937 rng(310);
     std::uniform_real_distribution<float> sample(-1.f, 1.f);
     std::vector<float> record(sizeof(*w) / 4);
@@ -70,15 +71,20 @@ bool check(int start, int index) {
     }
     std::fill_n(scales, plane / 64, 0x2c00);   // 1/16 in FP16
     std::vector<int8_t> data((start + rows) * 1024);
-    for (auto& v : data) v = int8_t(int(rng() % 33) - 16);
+    if (!fp4) for (auto& v : data) v = int8_t(int(rng() % 33) - 16);
     for (int id = 0; id < start + rows; ++id) {
-        for (int j = 0; j < 1024; ++j) {
-            int v = data[id * 1024 + j];
+        for (int part = 0; part < 4; ++part) {
+            int8_t* ref = data.data() + id * 1024 + part * 256;
+            block_q4_0 blocks[8];
+            if (fp4) lastkv_oracle::fp4_row(id * 4 + part, blocks, ref);
             for (int bank : {0, pages}) {
-                int row = (table[bank + id / 4] * 2 + (j / 256) % 2) * 4 + id % 4;
-                int index = (j / 512) * plane + row * 256 + j % 256;
-                codes[index] = int8_t(v);
-                values[index] = __half_as_ushort(__float2half(v / 16.f));
+                int row = (table[bank + id / 4] * 2 + part % 2) * 4 + id % 4;
+                int offset = (part / 2) * plane + row * 256;
+                if (fp4) std::copy_n(blocks, 8, packed + offset / QK4_0);
+                else for (int d = 0; d < 256; ++d) {
+                    codes[offset + d] = ref[d];
+                    values[offset + d] = __half_as_ushort(__float2half(ref[d] / 16.f));
+                }
             }
         }
     }
@@ -110,7 +116,12 @@ bool check(int start, int index) {
     for (bool i8 : {false, true}) {
         QsaAttnPools local;
         local.page_table = table;
-        if (i8) {
+        if (fp4) {
+            if (i8) continue;
+            local.kv_fp4 = true;
+            local.k_q4 = reinterpret_cast<uint8_t*>(packed);
+            local.v_q4 = reinterpret_cast<uint8_t*>(packed + plane / QK4_0);
+        } else if (i8) {
             local.k_q = codes;
             local.v_q = codes + plane;
             local.k_scale = local.v_scale = scales;
@@ -138,8 +149,8 @@ bool check(int start, int index) {
                     peak = std::max(peak, std::abs(expected[j]));
                     diff += out[j] != baseline[j];
                 }
-                std::printf("LastKV pos=%d i8=%d bf=%d scratch=%zu CPU max abs %.8g rel %.8g CUDA mismatches %d\n",
-                            start, i8, bf, size, err, err / peak, diff);
+                std::printf("LastKV pos=%d kv=%s bf=%d scratch=%zu CPU max abs %.8g rel %.8g CUDA mismatches %d\n",
+                            start, fp4 ? "nvfp4" : i8 ? "int8" : "fp16", bf, size, err, err / peak, diff);
                 if (diff || err > 0.0006 * peak) return false;
             }
         }
@@ -153,5 +164,7 @@ int main() {
     int n = 0;
     if (cudaGetDeviceCount(&n) != cudaSuccess || !n) return 77;
     // The donor has no record, but its ordinal is a valid compact record index.
-    return check(3070, 0) && check(8192, lastkv::donor) ? 0 : 1;
+    for (bool fp4 : {false, true})
+        if (!check(3070, 0, fp4) || !check(8192, lastkv::donor, fp4)) return 1;
+    return 0;
 }

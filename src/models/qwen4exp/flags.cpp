@@ -139,7 +139,7 @@ std::optional<int> finish_flags(Options& o) {
     if (!o.model.empty() && file.open(o.model, err) && file.find("lastkv")) {
         o.lastkv = true;
         o.model_name = "LastKV-Qwen4-Preview";
-        o.pack_kv_formats = {{"fp16"}, {"int8"}};
+        o.pack_kv_formats = {{"fp16"}, {"int8"}, {"nvfp4"}};
         o.quality_flags = "--spec 0 --adapt-swaps 0 --peer-adapt-swaps 0 --resident-experts";
         o.quality_window = 1;
         if (!o.spec_given) o.spec = 0;

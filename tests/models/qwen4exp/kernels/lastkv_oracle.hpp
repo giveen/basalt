@@ -1,11 +1,42 @@
 #pragma once
 
+#include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
 #include "basalt/models/qwen4exp/kernels/lastkv.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <random>
 
 namespace lastkv_oracle {
+
+// Make an NVFP4 row whose inverse Hadamard transform is exactly representable by the oracle's
+// int8 / 16 input. Each 32-value block contributes at most 12 + 2 to an unscaled output.
+inline void fp4_row(int seed, basalt::kernels::block_q4_0* dst, int8_t* decoded) {
+    constexpr int twice_e2m1[] = {0, 1, 2, 3, 4, 6, 8, 12};
+    std::minstd_rand rng(unsigned(seed) + 1);
+    std::fill_n(decoded, 256, 0);
+    for (int b = 0; b < 8; ++b) {
+        dst[b] = {};
+        const int large = rng() & 1;
+        dst[b].d = large ? 0x4038 : 0x3840;  // E4M3 scales 1 and 2
+        for (int half = 0; half < 2; ++half) {
+            const int i = rng() % 16;
+            const int code = half == large ? rng() % 8 : 2 + 2 * (rng() & 1);
+            const bool neg = rng() & 1;
+            dst[b].qs[i] |= uint8_t((code + (neg ? 8 : 0)) << (half * 4));
+            const int v = twice_e2m1[code] / (half == large ? 1 : 2);
+            decoded[b * 32 + half * 16 + i] = int8_t(neg ? -v : v);
+        }
+    }
+    for (int step = 1; step < 256; step *= 2)
+        for (int i = 0; i < 256; ++i) {
+            if (i & step) continue;
+            const int x = decoded[i], y = decoded[i + step];
+            decoded[i] = int8_t(x + y);
+            decoded[i + step] = int8_t(x - y);
+        }
+}
 
 // Scalar reference in double precision. Use the original token positions, including earlier
 // writes that have since been overwritten in the consumer's physical pool.

@@ -117,22 +117,32 @@ template<int group>
 struct Group {
     int row[capacity], first, last;
     // All probabilities consumed by a value gather share one row.
-    alignas(16) float prob[capacity][group];
+    union {
+        alignas(16) float prob[capacity][group];
+        Row weighted[group];  // reuse the probabilities after the NVFP4 value sums
+    };
     float sum[8];
 };
 
 // Do the two dot products in separate loops so only one set of queries is live.
-template<bool Far, bool Int8, int group, class Q>
+template<bool Far, int Mode, int group, class Q>
 __device__ void scores(const QsaAttnPools& pool, const Q* q, int stride, Row* scratch, Group<group>& s,
                        int n, float& mx) {
     const int lane = threadIdx.x & 31;
     static_assert(group == 2 || group == 8);
-    float x[group][Far ? 16 : 8];
+    float x[group][Far ? 2 : 1][8];
 #pragma unroll
     for (int h = 0; h < group; ++h) {
 #pragma unroll
-        for (int k = 0; k < (Far ? 16 : 8); ++k)
-            x[h][k] = Far ? scratch[h * stride].donor[lane + k * 32] : float(q[h * 256 + lane + k * 32]);
+        for (int part = 0; part < (Far ? 2 : 1); ++part) {
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                const int d = lane + k * 32;
+                x[h][part][k] = Far ? scratch[h * stride].donor[part * 256 + d] : float(q[h * 256 + d]);
+            }
+            // The adapters operate in the original basis. Only attention uses rotated NVFP4 rows.
+            if constexpr (Mode == 4) fwht256_regs(x[h][part], lane, 1.f / 16);
+        }
     }
     const int shared = s.last - s.first;
     const int count = Far ? shared : n - shared;
@@ -142,12 +152,12 @@ __device__ void scores(const QsaAttnPools& pool, const Q* q, int stride, Row* sc
         float dot[group]{};
 #pragma unroll
         for (int k = 0; k < 8; ++k) {
-            const float a = read<Int8, true>(pool, row, lane + k * 32);
-            const float b = Far ? read<Int8, true>(pool, row + 4, lane + k * 32) : 0.f;
+            const float a = read<Mode, true>(pool, row, lane + k * 32);
+            const float b = Far ? read<Mode, true>(pool, row + 4, lane + k * 32) : 0.f;
 #pragma unroll
             for (int h = 0; h < group; ++h) {
-                dot[h] = fmaf(x[h][k], a, dot[h]);
-                if constexpr (Far) dot[h] = fmaf(x[h][k + 8], b, dot[h]);
+                dot[h] = fmaf(x[h][0][k], a, dot[h]);
+                if constexpr (Far) dot[h] = fmaf(x[h][1][k], b, dot[h]);
             }
         }
         // Each XOR stage halves the lanes needed per head. Keep the two
@@ -171,7 +181,7 @@ __device__ void scores(const QsaAttnPools& pool, const Q* q, int stride, Row* sc
     }
 }
 
-template<bool Int8, int group, class Q>
+template<int Mode, int group, class Q>
 __device__ void mix_rows(const QsaAttnPools& local, const QsaAttnPools& history, const int* ids,
                          int pos, int n, int g, const Q* q, int stride, Row* scratch, Group<group>& s) {
     const int t = threadIdx.x;
@@ -186,8 +196,8 @@ __device__ void mix_rows(const QsaAttnPools& local, const QsaAttnPools& history,
     }
     __syncthreads();
     float mx = -CUDART_INF_F;
-    scores<false, Int8>(local, q, stride, scratch, s, n, mx);
-    scores<true, Int8>(history, q, stride, scratch, s, n, mx);
+    scores<false, Mode>(local, q, stride, scratch, s, n, mx);
+    scores<true, Mode>(history, q, stride, scratch, s, n, mx);
     float inv[group];
 #pragma unroll
     for (int h = 0; h < group; ++h) {
@@ -204,36 +214,56 @@ __device__ void mix_rows(const QsaAttnPools& local, const QsaAttnPools& history,
 #pragma unroll 8
     for (int j = 0; j < n - (s.last - s.first); ++j) {
         const int i = j < s.first ? j : j + s.last - s.first;
-        const float v = read<Int8, false>(local, s.row[i], t);
+        const float v = read<Mode, false>(local, s.row[i], t);
 #pragma unroll
         for (int h = 0; h < group; ++h) own[h] = fmaf(s.prob[i][h], v, own[h]);
     }
 #pragma unroll 8
     for (int i = s.first; i < s.last; ++i) {
-        const float v = read<Int8, false>(history, s.row[i], t);
-        const float u = read<Int8, false>(history, s.row[i] + 4, t);
+        const float v = read<Mode, false>(history, s.row[i], t);
+        const float u = read<Mode, false>(history, s.row[i] + 4, t);
 #pragma unroll
         for (int h = 0; h < group; ++h) {
             a[h] = fmaf(s.prob[i][h], v, a[h]);
             b[h] = fmaf(s.prob[i][h], u, b[h]);
         }
     }
+    if constexpr (Mode == 4) __syncthreads();  // all warps have finished reading prob
 #pragma unroll
     for (int h = 0; h < group; ++h) {
-        scratch[h * stride].own[t] = own[h] * inv[h];
-        scratch[h * stride].donor[t] = a[h] * inv[h];
-        scratch[h * stride].donor[t + 256] = b[h] * inv[h];
+        Row& dst = Mode == 4 ? s.weighted[h] : scratch[h * stride];
+        dst.own[t] = own[h] * inv[h];
+        dst.donor[t] = a[h] * inv[h];
+        dst.donor[t + 256] = b[h] * inv[h];
+    }
+    if constexpr (Mode == 4) {
+        // Each warp restores one 256-vector before the nonlinear output adapter and gate.
+        __syncthreads();
+        const int lane = t & 31;
+        for (int i = t / 32; i < 3 * group; i += 8) {
+            const int h = i % group, part = i / group;
+            const Row& src = s.weighted[h];
+            Row& dst = scratch[h * stride];
+            const float* from = part == 2 ? src.own : src.donor + part * 256;
+            float* to = part == 2 ? dst.own : dst.donor + part * 256;
+            float x[8];
+#pragma unroll
+            for (int k = 0; k < 8; ++k) x[k] = from[lane + k * 32];
+            fwht256_regs(x, lane, 1.f / 16);
+#pragma unroll
+            for (int k = 0; k < 8; ++k) to[lane + k * 32] = x[k];
+        }
     }
 }
 
-template<bool Int8, int group, class Q>
+template<int Mode, int group, class Q>
 __global__ void __launch_bounds__(256, 1) mix_kernel(QsaAttnPools local, QsaAttnPools history, const int* ids, const int* steps,
                            int cap, int head0, int rows, const Q* q, Row* scratch) {
     extern __shared__ __align__(16) unsigned char buffer[];
     auto& s = *reinterpret_cast<Group<group>*>(buffer);
     const int token = blockIdx.x, h = head0 + blockIdx.y * group;
     const int* step = steps + token * kStepCount;
-    mix_rows<Int8>(local, history, ids + token * cap, step[kStepPos], step[kStepWidth], h / 8,
+    mix_rows<Mode>(local, history, ids + token * cap, step[kStepPos], step[kStepWidth], h / 8,
                    q + (token * 16 + h) * 256, rows, scratch + blockIdx.y * group * rows + token, s);
 }
 
@@ -299,14 +329,14 @@ bool prompt(const float* weights, int record, const QsaAttnPools& local, const Q
             const int32_t* ids, const int32_t* steps, int cap, int page_size, int rows,
             const void* q, bool bf16, const void* gate, float* workspace, uint64_t bytes, uint16_t* out, void* stream) {
     if (bytes < 2 * sizeof(Row) || page_size != 4 || cap <= 0 || cap > capacity || rows <= 0 || !workspace || !weights ||
-        record < 0 || record >= consumers) return false;
+        record < 0 || record >= consumers || local.kv_fp4 != history.kv_fp4) return false;
     const auto* w = reinterpret_cast<const Weights*>(weights) + record;
     auto* scratch = reinterpret_cast<Row*>(workspace);
     auto cs = (cudaStream_t) stream;
     // One block per KV head reuses the selected rows for its eight queries. A tiny workspace may only hold a pair.
-    auto launch = [&]<int group, bool Int8, class Q>(const Q* query) {
+    auto launch = [&]<int group, int Mode, class Q>(const Q* query) {
         constexpr size_t shared = sizeof(Group<group>);
-        if (cuda_launch::ensure_dynamic_smem<mix_kernel<Int8, group, Q>>(shared) != cudaSuccess) return false;
+        if (cuda_launch::ensure_dynamic_smem<mix_kernel<Mode, group, Q>>(shared) != cudaSuccess) return false;
         const int head_tile = (int) std::min<uint64_t>(heads / group, bytes / (group * sizeof(Row))) * group;
         const int limit = (int) std::min<uint64_t>(rows, bytes / (head_tile * sizeof(Row)));
         // Spread short tails over the other launches instead of leaving a nearly empty grid.
@@ -319,7 +349,7 @@ bool prompt(const float* weights, int record, const QsaAttnPools& local, const Q
                 const int n = std::min(head_tile, heads - h);
                 const dim3 proj((count + batch - 1) / batch, n), mix(count, n / group);
                 query_kernel<<<proj, 256, 0, cs>>>(w, h, count, query + offset, scratch);
-                mix_kernel<Int8, group><<<mix, 256, shared, cs>>>(local, history, ids + begin * cap,
+                mix_kernel<Mode, group><<<mix, 256, shared, cs>>>(local, history, ids + begin * cap,
                     steps + begin * kStepCount, cap, h, count, query + offset, scratch);
                 output_kernel<<<proj, 256, 0, cs>>>(w, h, count, query + offset, static_cast<const Q*>(gate) + 2 * offset,
                     scratch, reinterpret_cast<half*>(out) + offset);
@@ -327,10 +357,12 @@ bool prompt(const float* weights, int record, const QsaAttnPools& local, const Q
         }
         return true;
     };
+    auto dispatch = [&]<int group>(auto* query) {
+        if (local.kv_fp4) return launch.template operator()<group, 4>(query);
+        return local.k_q ? launch.template operator()<group, 1>(query) : launch.template operator()<group, 0>(query);
+    };
     auto run = [&](auto* query) {
-        if (bytes >= 8 * sizeof(Row))
-            return local.k_q ? launch.template operator()<8, true>(query) : launch.template operator()<8, false>(query);
-        return local.k_q ? launch.template operator()<2, true>(query) : launch.template operator()<2, false>(query);
+        return bytes >= 8 * sizeof(Row) ? dispatch.template operator()<8>(query) : dispatch.template operator()<2>(query);
     };
     return bf16 ? run(static_cast<const __nv_bfloat16*>(q)) : run(static_cast<const float*>(q));
 }

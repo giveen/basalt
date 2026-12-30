@@ -30,6 +30,8 @@ inline constexpr uint64_t adapter_bytes(uint16_t mask) {
     return std::popcount(mask) * sizeof(Weights);
 }
 
+// Both pools use the same format. The caller passes unrotated queries and receives
+// unrotated values even for NVFP4, since the learned projections use that basis.
 // Split-K decode on 4-cell pages. Scratch holds qsa_decode_attn_scratch_floats(2051, s)
 // floats per row, including for selections shorter than the full budget.
 void decode(const float* weights, int record, const QsaAttnPools& local, const QsaAttnPools& history,

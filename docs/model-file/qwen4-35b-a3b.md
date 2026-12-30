@@ -85,7 +85,7 @@ at 131,072 tokens the INT8 session layout drops from 1,582.4 to 441.9 MiB, befor
 This compares session layouts at equal capacity. Actual device use also depends on scratch space,
 expert placement and how many pages an ordinary elastic cache has committed.
 
-Use one GPU and one request at a time, with resident `fp16` or `int8` KV and speculation off.
+Use one GPU and one request at a time, with resident `fp16`, `int8` or `nvfp4` KV and speculation off.
 Prompt and conversation reuse are disabled because the rolling pages cannot restore an arbitrary prefix.
 The ordinary Qwen4 BF16 quality reference measures the combined effect of the model change and conversion.
 Use a matching BF16 LastKV reference to check conversion and runtime precision. See the
@@ -97,6 +97,16 @@ Add `--lastkv-hybrid` to the conversion command and give the output a separate n
 Basalt layout uses the same Preview weights and keeps full history at layers 15, 19, 27 and 31 (zero-based).
 Layers 3, 7, 11, 23, 35 and 39 still read old positions from layer 27. The same serving restrictions apply.
 Check for `LastKV Preview hybrid` and `6 consumers` in the startup log.
+
+The cache and the expert weights can be quantized independently. Set `--kv nvfp4` at launch to use
+NVFP4 for both the local and donor caches. The maps operate on unrotated data. The kernels rotate the
+queries after projection and undo the rotation on each weighted value before the output map. At 131,072
+tokens this uses 568.0 MiB for the session plus 90.4 MiB for the maps, versus 982.4 MiB for ten independent
+NVFP4 histories. The maps start paying for themselves at about 32,600 allocated tokens.
+
+For calibrated NVFP4 experts, add `--expert-stats STATS.npz` alongside `--lastkv-hybrid` when converting
+from the BF16 checkpoint. Use routed input statistics from the Preview weights with the same layer policy.
+The pack records the rounding method in `meta.checkpoint.experts.repack`.
 
 The pack sets `qwen4exp.lastkv.version = 2` and `qwen4exp.lastkv.consumer_mask = 807`. Bit `i` marks
 a sharing layer at index `4*i + 3`. The converter validates all nine maps and writes only the six selected

@@ -40,8 +40,8 @@ int model(Context& context) {
                     if (!g.lastkv_mask || !o.lastkv || context.model_file->range("lastkv").bytes != bytes)
                         return fatal_start_error("invalid LastKV Preview adapter section");
                     if (!no_spec || o.batch > 1 || o.gpus.mode != basalt::program::GpuMode::One ||
-                        o.kv_resident || o.vram_elastic || (!o.kv.empty() && o.kv != "fp16" && o.kv != "int8"))
-                        return fatal_start_error("LastKV Preview needs single-GPU --serve --spec 0 with one request and resident fp16 or int8 KV");
+                        o.kv_resident || o.vram_elastic || (!o.kv.empty() && o.kv != "fp16" && o.kv != "int8" && o.kv != "nvfp4"))
+                        return fatal_start_error("LastKV Preview needs single-GPU --serve --spec 0 with one request and resident fp16, int8 or nvfp4 KV");
                     std::vector<uint8_t> data;
                     if (!context.model_file->read("lastkv", data, err)) return fatal_start_error(err);
                     float* ptr = nullptr;

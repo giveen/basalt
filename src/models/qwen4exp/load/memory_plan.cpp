@@ -577,8 +577,8 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     o.kv = ask.kv;
     if (k.g.lastkv_mask) {
         if (!o.serve || o.gpus.mode != program::GpuMode::One || o.batch > 1 || o.kv_resident || o.vram_elastic ||
-            (o.spec_given && o.spec >= 2) || (o.kv != "fp16" && o.kv != "int8")) {
-            p.reason = "LastKV Preview needs single-GPU --serve --spec 0 with one request and resident fp16 or int8 KV";
+            (o.spec_given && o.spec >= 2) || (o.kv != "fp16" && o.kv != "int8" && o.kv != "nvfp4")) {
+            p.reason = "LastKV Preview needs single-GPU --serve --spec 0 with one request and resident fp16, int8 or nvfp4 KV";
             return;
         }
         o.lastkv = true;

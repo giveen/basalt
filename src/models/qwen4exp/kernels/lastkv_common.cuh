@@ -1,6 +1,9 @@
 #pragma once
 
+#include "basalt/kernels/kv_fp4.cuh"
+#include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
 #include "basalt/models/qwen4exp/kernels/lastkv.hpp"
+#include "fwht256.cuh"
 
 #include <cuda_fp16.h>
 #include <math_constants.h>
@@ -45,10 +48,19 @@ __device__ __forceinline__ int pool_row(const QsaAttnPools& local, const QsaAttn
     return (page * 2 + (far ? 0 : group)) * 4 + id % 4;
 }
 
-template<bool Int8, bool Key>
+// Same modes as qsa_decode_attn. Each NVFP4 block pairs two 16-value groups:
+// their scales occupy the two bytes of d and their codes share each byte of qs.
+template<int Mode, bool Key>
 __device__ __forceinline__ float read(const QsaAttnPools& p, int row, int d) {
+    static_assert(Mode == 0 || Mode == 1 || Mode == 4);
     const size_t i = (size_t) row * 256 + d;
-    if constexpr (Int8) {
+    if constexpr (Mode == 4) {
+        const auto& b = reinterpret_cast<const block_q4_0*>(Key ? p.k_q4 : p.v_q4)[i / QK4_0];
+        const unsigned scale = (d & 16) ? b.d >> 8 : b.d & 255;
+        const unsigned pair = b.qs[d & 15];
+        const unsigned code = (d & 16) ? pair >> 4 : pair & 15;
+        return kv4_e2m1_value14(code) * (kv4_e4m3_value(scale) * 16384.f);
+    } else if constexpr (Mode == 1) {
         const float scale = __half2float(reinterpret_cast<const half*>(Key ? p.k_scale : p.v_scale)[i / 64]);
         return scale * (Key ? p.k_q : p.v_q)[i];
     }
