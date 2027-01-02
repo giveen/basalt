@@ -1,6 +1,6 @@
 # LastKV Preview precision
 
-See the [final evaluation](qwen4-lastkv-evaluation.md) for the deployment recommendation and GPU measurements.
+See the [evaluation and parity investigation](qwen4-lastkv-evaluation.md) for the deployment recommendation and GPU measurements.
 
 The [Preview pack](../model-file/qwen4-35b-a3b.md#experimental-lastkv-preview) changes how indexed attention
 uses history. A short prompt can exercise only the local cache. For a comparison, include queries at and
@@ -38,6 +38,33 @@ The second table covers 1,611 assistant targets from conversations 410, 412 and 
 from the reference to the tested distribution. KL values across comparisons cannot be added or subtracted
 to assign the loss to individual stages. The uncertainty is one conversation-bootstrap standard error
 from 2,000 resamples. Three conversations give a limited estimate of variation.
+
+## Long-context benchmark comparison
+
+The [upstream BF16 results](https://github.com/Zefan-Cai/LastKV/blob/0c97e40/benchmarks/results/roadmap_2026/llm_perf_bench_qwen4_h100.json)
+report a global top-20 KL of 0.005494 on 4,759 of 6,429 scored tokens. The run set
+`long_context_top_k` to zero. All 1,501 long-context tokens were excluded from that KL.
+The long-context category still reports target-token divergence (K3), perplexity and partial top-1 coverage.
+
+| BF16 comparison | Targets | Mean K3 | Top-1 agreement | Top-1 targets | PPL ratio |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Upstream perfbench lite, long context | 1,501 | 0.1865 | 89.83% | 1,288 | 1.202 |
+| Preview HF, conversation 410 | 411 | 0.1123 | 93.19% | 411 | 1.148 |
+| Preview HF, conversation 412 | 600 | 0.2478 | 85.50% | 600 | 1.442 |
+| Preview HF, conversation 416 | 600 | 0.3639 | 85.50% | 600 | 1.605 |
+| Preview HF, pooled | 1,611 | 0.2565 | 87.46% | 1,611 | 1.416 |
+
+The HF rows reuse the archived `HF-ordinary -> HF-LastKV` arrays in
+`lastkv-a6ad94db4/metrics.npz`. For each target, subtract the shared negative log probability
+from the independent negative log probability to get `d = log Q - log P`. Following
+[perfbench](https://github.com/ninehills/llm-perf-bench/blob/9b4009076d2d2132a35dde22d6c74a8bcc49852b/internal/kl/math.go),
+average `expm1(d) - d` over tokens, using `d*d/2` for `abs(d) < 1e-7`. The PPL ratio is
+`exp(-mean(d))`. Pool the targets before averaging.
+
+The archived targets came from stock Qwen4, while the HF reference uses Preview with independent
+histories. K3 on these fixed targets can differ from the full-vocabulary KL of 0.3320. The 2.37-point
+top-1 gap compares different prompts and token coverage across two sets of three conversations.
+It cannot establish cross-runtime parity or identify an implementation error.
 
 ## Hybrid LastKV
 

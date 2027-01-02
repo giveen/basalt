@@ -1,10 +1,73 @@
 # Qwen4 LastKV evaluation
 
-**Decision, 30 December 2026.** Park the LastKV prototype. For Qwen4-35B-A3B, use the standard NVFP4
+**Production recommendation.** Keep LastKV experimental. For Qwen4-35B-A3B, use the standard NVFP4
 pack with ordinary NVFP4 KV when memory is tight. INT8 KV gave the closest match to the BF16 reference.
-Keep the branch for future experiments if a new checkpoint preserves long-context quality.
+Cross-runtime parity remains open following the [upstream review](https://github.com/Zefan-Cai/LastKV/issues/5#issuecomment-8277401426).
 
-## What changed
+## Preview parity investigation
+
+The [BF16 comparison](qwen4-lastkv.md) used the same Preview backbone with independent and shared
+histories in Transformers and Triton. It isolates a difference before Basalt quantization. It cannot
+distinguish a checkpoint effect from an integration error. The archived per-token scores break down as follows.
+
+| Conversation | Assistant targets | Full-vocabulary KL (nats) | Top-1 agreement | Independent CE | Shared CE |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 410 | 411 | 0.1579 | 93.19% | 0.1625 | 0.3002 |
+| 412 | 600 | 0.3513 | 85.50% | 0.1583 | 0.5242 |
+| 416 | 600 | 0.4319 | 85.50% | 0.1657 | 0.6391 |
+| Pooled | 1,611 | 0.3320 | 87.46% | 0.1621 | 0.5098 |
+
+Cross-entropy (CE) is in nats per target. The three independent means are similar even though KL varies
+by more than a factor of two. Upstream's synthetic prompt has much lower reference CE (0.00461) and
+uses a truncated distribution plus residual mass. Its KL of 0.00572 is unsuitable as a threshold for
+these conversations. The [long-context comparison](qwen4-lastkv.md#long-context-benchmark-comparison)
+uses the same target-token formula on both sets and still shows a gap.
+
+At [8888e41](https://github.com/Zefan-Cai/LastKV/tree/8888e41), running
+`python3 scripts/verify_golden_parity.py --fixture-dir tests/golden_parity` passed all five upstream
+cases. The cross-head case had maximum absolute error 1.192e-7. It uses precomputed donor queries,
+head dimension 32 and a linear output map. It exercises neither the full dynamic adapters nor Basalt CUDA.
+
+For the [boundary trace](https://github.com/Zefan-Cai/LastKV/blob/8888e41/tests/golden_parity/qwen4_preview_vllm_boundary_traces.json),
+use Preview with all nine consumers sharing layer 27. Verify the prompt ID digest first. Compare the
+BF16 integration with vLLM before measuring Basalt's additional quantization error. Check top-10 log
+probabilities and argmax at 3071/3072, 5119/5120, 5316 and 6143, then the 16 greedy tokens for both
+aligned and unaligned prefixes. At query 3072, key 1024 first becomes eligible for donor access if
+selected by the consumer indexer. A mismatch before that transition warrants checking the independent
+path first. The hybrid and stock transfer are separate experiments.
+
+### What the upstream fixes cover
+
+Through [0c97e40](https://github.com/Zefan-Cai/LastKV/commit/0c97e40), the Qwen4 vLLM overlay
+operator and golden fixtures were unchanged from 8888e41. Two related fixes have narrower scope.
+
+- [PR #2](https://github.com/Zefan-Cai/LastKV/pull/2) corrects truncated donor history and a
+  double-counted window boundary in the generic HF retrofit. The archived HF integration retained
+  full pages and called the vLLM operator directly, bypassing that chunk loop.
+- [Issue #11](https://github.com/Zefan-Cai/LastKV/issues/11) covers FP16 cache detection and
+  adapter packing in the standalone paged Triton path. The archived comparison used BF16.
+
+[Issue #7](https://github.com/Zefan-Cai/LastKV/issues/7#issuecomment-8277401292) confirms the
+window slides continuously across chunk boundaries. For causal keys selected by each consumer,
+the donor interval is inclusive from 1024 through `q - 2048`. All other keys remain local.
+
+The [upstream failure analysis](https://github.com/Zefan-Cai/LastKV/blob/0c97e40/docs/FAILURE_ANALYSIS_LONGBENCH_COMPLEXCONSTRAINTS.md)
+reports weaker multi-hop and table reasoning. Preview scored 38.77% against stock Qwen4's 46.72%
+on LongBench-v2, including 33 unscored Preview items. That comparison changes the backbone too.
+In the [hybrid experiment](qwen4-lastkv.md#hybrid-lastkv), restoring independent histories at
+15, 19 and 31 reduced mean KL from 0.3320 to 0.1575 on the same three conversations.
+The layer choice was evaluated on those conversations, so a held-out test is still needed.
+
+### Outstanding parity check
+
+The [tensor request](https://github.com/Zefan-Cai/LastKV/issues/5#issuecomment-8307380463)
+covers layers 3, 15, 19 and 31 at the six queries above. Restore the matching Preview checkpoint
+and verify the input IDs, dtype, head order and capture point before comparing per-head outputs.
+Prefer the combined attention output before the QSA sigmoid gate and output projection. At the
+first mismatch, compare selected key IDs and donor routing before inspecting the dynamic adapters.
+The archived scores cannot reconstruct these activations.
+
+## Hybrid and transfer results
 
 The [hybrid implementation](../model-file/qwen4-35b-a3b.md#hybrid-lastkv) retains independent histories
 at layers 15, 19, 27 and 31. Six other layers read older positions from layer 27. The maps cost 90.4 MiB.
